@@ -46,6 +46,8 @@ struct TransferSnapshot {
     std::int64_t eta_seconds{-1};
     std::uint32_t retry_attempt{0};
     bool can_retry{false};
+    bool can_pause{false};
+    bool can_resume{false};
     std::string error_message;
     bool is_text{false};
     std::string text_content;

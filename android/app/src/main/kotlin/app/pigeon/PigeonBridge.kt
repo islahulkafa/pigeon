@@ -42,6 +42,8 @@ data class TransferItem(
     val etaSeconds: Long = -1L,
     val retryAttempt: Int = 0,
     val canRetry: Boolean = false,
+    val canPause: Boolean = false,
+    val canResume: Boolean = false,
 )
 
 data class PendingFileItem(
@@ -217,6 +219,9 @@ object PigeonBridge {
     }
 
     fun retryTransfer(context: Context, transferId: Long) {
+        if (nativeRetryTransfer(transferId)) {
+            return
+        }
         val spec = synchronized(outboundSources) { outboundSources[transferId] } ?: return
         val appCtx = context.applicationContext
         if (spec.treeUri != null) {
@@ -267,8 +272,31 @@ object PigeonBridge {
     fun respondPair(requestId: Long, accept: Boolean) = nativeRespondPair(requestId, accept)
     fun requestPair(peer: PeerItem): Long = nativeRequestPair(peer.ip, peer.port, peer.name)
     fun cancelTransfer(transferId: Long) = nativeCancelTransfer(transferId)
+    fun pauseTransfer(transferId: Long): Boolean = nativePauseTransfer(transferId)
+    fun resumeTransfer(transferId: Long): Boolean = nativeResumeTransfer(transferId)
     fun removeTrusted(fp: String) = nativeRemoveTrusted(fp)
     fun addPeerByIp(ip: String, port: Int, name: String): String = nativeAddPeerByIp(ip, port, name)
+
+    fun connectAndPairFromUri(rawUri: String): Result<String> {
+        val parsed = parseConnectUri(rawUri)
+            ?: return Result.failure(IllegalArgumentException("Invalid pigeon:// QR link"))
+        val name = parsed.deviceName.ifBlank { parsed.ip }
+        val fp = parsed.fingerprintHex.orEmpty()
+        val addErr = if (fp.isNotEmpty()) {
+            nativeAddPeerPinned(parsed.ip, parsed.port, name, fp)
+        } else {
+            nativeAddPeerByIp(parsed.ip, parsed.port, name)
+        }
+        if (addErr.isNotEmpty()) {
+            return Result.failure(IllegalStateException(addErr))
+        }
+        if (fp.isNotEmpty()) {
+            nativeRequestPairPinned(parsed.ip, parsed.port, name, fp)
+        } else {
+            nativeRequestPair(parsed.ip, parsed.port, name)
+        }
+        return Result.success(name)
+    }
     fun setDiscoverable(enabled: Boolean) = nativeSetDiscoverable(enabled)
     fun updateSettings(deviceName: String, autoAcceptTrusted: Boolean) =
         nativeUpdateSettings(deviceName, autoAcceptTrusted)
@@ -321,6 +349,9 @@ object PigeonBridge {
                         tx.error.contains("mismatch", ignoreCase = true)))
                 ) {
                     MediaStoreSink.abortEntries(ctx, entries)
+                    doneIds.add(id)
+                } else if (tx.status == 6) {
+                    MediaStoreSink.preserveEntries(ctx, entries)
                     doneIds.add(id)
                 } else if (tx.status >= 5) {
                     MediaStoreSink.preserveEntries(ctx, entries)
@@ -390,10 +421,25 @@ object PigeonBridge {
     )
 
     private external fun nativeCancelTransfer(transferId: Long)
+    private external fun nativePauseTransfer(transferId: Long): Boolean
+    private external fun nativeResumeTransfer(transferId: Long): Boolean
+    private external fun nativeRetryTransfer(transferId: Long): Boolean
     private external fun nativeRequestPair(ip: String, port: Int, peerName: String): Long
+    private external fun nativeRequestPairPinned(
+        ip: String,
+        port: Int,
+        peerName: String,
+        fingerprintHex: String,
+    ): Long
     private external fun nativeRespondPair(requestId: Long, accept: Boolean)
     private external fun nativeRemoveTrusted(fingerprintHex: String)
     private external fun nativeAddPeerByIp(ip: String, port: Int, name: String): String
+    private external fun nativeAddPeerPinned(
+        ip: String,
+        port: Int,
+        name: String,
+        fingerprintHex: String,
+    ): String
     private external fun nativeSetDiscoverable(enabled: Boolean)
     private external fun nativeUpdateSettings(deviceName: String, autoAcceptTrusted: Boolean)
     private external fun nativeRefreshDiscovery()
@@ -447,6 +493,8 @@ object PigeonBridge {
                             etaSeconds = t.optLong("etaSeconds", -1L),
                             retryAttempt = t.optInt("retryAttempt", 0),
                             canRetry = t.optBoolean("canRetry", false) || (direction == 0 && status == 5 && hasLocalRetry),
+                            canPause = t.optBoolean("canPause", false),
+                            canResume = t.optBoolean("canResume", false),
                         )
                     )
                 }

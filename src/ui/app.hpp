@@ -6,6 +6,7 @@
 #include "ui/dialogs/add_device_dialog.hpp"
 #include "ui/dialogs/incoming_request_dialog.hpp"
 #include "ui/dialogs/pair_device_dialog.hpp"
+#include "ui/dialogs/qr_code_dialog.hpp"
 #include "ui/dialogs/send_files_dialog.hpp"
 #include "ui/dialogs/send_text_dialog.hpp"
 #include "ui/dialogs/settings_dialog.hpp"
@@ -87,6 +88,7 @@ private:
     void OnChar(std::uint32_t codepoint);
     void OnDropFiles(std::vector<std::filesystem::path> paths, float phys_x, float phys_y);
     void OnTrayCommand(std::uint32_t command_id);
+    void HandleToastAction(std::string_view raw_args);
 
     void OpenMenuDropdown(std::size_t menu_idx);
     void ExecuteMenuCommand(int cmd_id);
@@ -105,6 +107,7 @@ private:
     void OpenIncomingDialog(const PendingRequestSnapshot& req);
     void OpenPairDialog(const PendingRequestSnapshot& req);
     void OpenAddDeviceWindow();
+    void OpenQrCodeWindow();
     void OpenSendFilesWindow(std::vector<std::filesystem::path> paths);
     void OpenSettingsWindow();
     void OpenAboutWindow();
@@ -183,6 +186,8 @@ private:
     PairDeviceDialog pair_dialog_;
     SecondaryHost add_device_host_;
     AddDeviceDialog add_device_dialog_;
+    SecondaryHost qr_host_;
+    QrCodeDialog qr_dialog_;
     SecondaryHost send_files_host_;
     SendFilesDialog send_files_dialog_;
     SecondaryHost send_text_host_;

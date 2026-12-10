@@ -479,4 +479,101 @@ TEST(TransferLoopbackTest, LoopbackThroughput64MiBSanity) {
     EXPECT_GT(max_speed, 0.0);
 }
 
+TEST(TransferLoopbackTest, PausePreservesPartialAndResumeCompletes) {
+    TempDir src_dir("pause_src");
+    TempDir dst_dir("pause_dst");
+
+    constexpr std::size_t kSize = 6U * 1024U * 1024U;
+    std::vector<std::uint8_t> data(kSize);
+    for (std::size_t i = 0; i < kSize; ++i) {
+        data[i] = static_cast<std::uint8_t>((i * 37U + 11U) & 0xFFU);
+    }
+    const auto src_path = src_dir.path / "pausable.bin";
+    {
+        auto nf = pigeon::NativeFile::CreateTruncated(src_path, true);
+        ASSERT_TRUE(nf.has_value());
+        ASSERT_TRUE(
+            nf->WriteAt(0, std::span<const std::byte>(reinterpret_cast<const std::byte*>(data.data()),
+                                                      data.size()))
+                .has_value());
+    }
+
+    auto built = pigeon::BuildManifestFromPaths(std::array{src_path}, "PauseSender");
+    ASSERT_TRUE(built.has_value());
+    std::vector<std::unique_ptr<pigeon::FileSource>> sources;
+    sources.push_back(std::make_unique<pigeon::PathFileSource>(
+        *pigeon::PathFileSource::Open(built->file_paths[0])));
+
+    {
+        auto [s_ch, r_ch] = MakeSecureChannelPair();
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> pause{false};
+        auto r_fut = std::async(std::launch::async, [&]() {
+            return pigeon::TransferReceiver::Receive(
+                r_ch, dst_dir.path,
+                [](const auto&, const auto&, const auto&) {
+                    return pigeon::ReceiveDecision::Accept();
+                },
+                {}, cancel);
+        });
+        auto s_res = pigeon::TransferSender::Send(
+            s_ch, built->manifest, sources,
+            [&](const pigeon::TransferProgress& prog) {
+                if (prog.bytes_transferred >= 2U * 1024U * 1024U) {
+                    pause.store(true, std::memory_order_release);
+                }
+            },
+            cancel, &pause);
+        auto r_res = r_fut.get();
+        ASSERT_FALSE(s_res.has_value());
+        EXPECT_EQ(s_res.error().code, pigeon::ErrorCode::Paused);
+        ASSERT_FALSE(r_res.has_value());
+        EXPECT_EQ(r_res.error().code, pigeon::ErrorCode::Paused);
+    }
+
+    EXPECT_FALSE(std::filesystem::exists(dst_dir.path / "pausable.bin"));
+    const auto partial_dir = dst_dir.path / ".pigeon-partial";
+    ASSERT_TRUE(std::filesystem::exists(partial_dir));
+    std::uint64_t part_bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(partial_dir)) {
+        if (entry.path().extension() == ".part") {
+            part_bytes = entry.file_size();
+        }
+    }
+    EXPECT_GE(part_bytes, 1024ULL * 1024ULL);
+    EXPECT_LT(part_bytes, kSize);
+
+    {
+        auto [s_ch, r_ch] = MakeSecureChannelPair();
+        std::atomic<bool> cancel{false};
+        auto r_fut = std::async(std::launch::async, [&]() {
+            return pigeon::TransferReceiver::Receive(
+                r_ch, dst_dir.path,
+                [](const auto&, const auto&, const auto&) {
+                    return pigeon::ReceiveDecision::Accept();
+                },
+                {}, cancel);
+        });
+        auto s_res = pigeon::TransferSender::Send(s_ch, built->manifest, sources, {}, cancel);
+        auto r_res = r_fut.get();
+        ASSERT_TRUE(s_res.has_value()) << s_res.error().ToString();
+        ASSERT_TRUE(r_res.has_value()) << r_res.error().ToString();
+    }
+
+    EXPECT_EQ(std::filesystem::file_size(dst_dir.path / "pausable.bin"), kSize);
+    auto dst_file = pigeon::NativeFile::OpenReadOnly(dst_dir.path / "pausable.bin");
+    ASSERT_TRUE(dst_file.has_value());
+    std::vector<std::uint8_t> read_back(kSize);
+    std::size_t off = 0;
+    while (off < kSize) {
+        auto got = dst_file->ReadAt(
+            off, std::span<std::byte>(reinterpret_cast<std::byte*>(read_back.data() + off),
+                                      kSize - off));
+        ASSERT_TRUE(got.has_value());
+        ASSERT_GT(*got, 0U);
+        off += *got;
+    }
+    EXPECT_EQ(read_back, data);
+}
+
 } // namespace

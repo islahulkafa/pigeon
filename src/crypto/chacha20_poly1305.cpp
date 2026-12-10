@@ -7,7 +7,14 @@
 #include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
+#include <immintrin.h>
+#if !defined(_MSC_VER)
+#if defined(_WIN32)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -170,6 +177,125 @@ void ChaCha20Xor4BlocksSse2(const std::array<std::uint32_t, 16>& base, std::uint
     StoreXor4xSse2(x[8], x[9], x[10], x[11], 32U, in, out);
     StoreXor4xSse2(x[12], x[13], x[14], x[15], 48U, in, out);
 }
+
+#if !defined(_MSC_VER)
+__attribute__((target("xsave"))) std::uint64_t ReadXcr0() noexcept {
+    return _xgetbv(0);
+}
+
+[[nodiscard]] bool DetectAvx2() noexcept {
+    int info1[4]{};
+    int info7[4]{};
+#if defined(_WIN32)
+    __cpuidex(info1, 1, 0);
+    __cpuidex(info7, 7, 0);
+#else
+    __cpuid_count(1, 0, info1[0], info1[1], info1[2], info1[3]);
+    __cpuid_count(7, 0, info7[0], info7[1], info7[2], info7[3]);
+#endif
+    const bool has_osxsave = (static_cast<std::uint32_t>(info1[2]) & (1U << 27U)) != 0U;
+    const bool has_avx = (static_cast<std::uint32_t>(info1[2]) & (1U << 28U)) != 0U;
+    if (!has_osxsave || !has_avx) {
+        return false;
+    }
+    if ((ReadXcr0() & 0x6ULL) != 0x6ULL) {
+        return false;
+    }
+    return (static_cast<std::uint32_t>(info7[1]) & (1U << 5U)) != 0U;
+}
+
+__attribute__((target("avx2"))) inline void
+QuarterRound8xAvx2(__m256i& a, __m256i& b, __m256i& c, __m256i& d, __m256i rot16,
+                   __m256i rot8) noexcept {
+    a = _mm256_add_epi32(a, b);
+    d = _mm256_xor_si256(d, a);
+    d = _mm256_shuffle_epi8(d, rot16);
+    c = _mm256_add_epi32(c, d);
+    b = _mm256_xor_si256(b, c);
+    b = _mm256_xor_si256(_mm256_slli_epi32(b, 12), _mm256_srli_epi32(b, 20));
+    a = _mm256_add_epi32(a, b);
+    d = _mm256_xor_si256(d, a);
+    d = _mm256_shuffle_epi8(d, rot8);
+    c = _mm256_add_epi32(c, d);
+    b = _mm256_xor_si256(b, c);
+    b = _mm256_xor_si256(_mm256_slli_epi32(b, 7), _mm256_srli_epi32(b, 25));
+}
+
+__attribute__((target("avx2"))) inline void
+StoreXorPairAvx2(std::size_t idx, std::size_t col_bytes, __m256i ks, const std::uint8_t* in,
+                 std::uint8_t* out) noexcept {
+    const std::size_t off0 = idx * 64U + col_bytes;
+    const std::size_t off1 = (idx + 4U) * 64U + col_bytes;
+    const __m128i lo = _mm256_castsi256_si128(ks);
+    const __m128i hi = _mm256_extracti128_si256(ks, 1);
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(out + off0),
+        _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off0)), lo));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(out + off1),
+        _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off1)), hi));
+}
+
+__attribute__((target("avx2"))) inline void
+StoreXor8xAvx2(__m256i r0, __m256i r1, __m256i r2, __m256i r3, std::size_t col_bytes,
+               const std::uint8_t* in, std::uint8_t* out) noexcept {
+    const __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
+    const __m256i t1 = _mm256_unpacklo_epi32(r2, r3);
+    const __m256i t2 = _mm256_unpackhi_epi32(r0, r1);
+    const __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
+
+    const __m256i b0 = _mm256_unpacklo_epi64(t0, t1);
+    const __m256i b1 = _mm256_unpackhi_epi64(t0, t1);
+    const __m256i b2 = _mm256_unpacklo_epi64(t2, t3);
+    const __m256i b3 = _mm256_unpackhi_epi64(t2, t3);
+
+    StoreXorPairAvx2(0U, col_bytes, b0, in, out);
+    StoreXorPairAvx2(1U, col_bytes, b1, in, out);
+    StoreXorPairAvx2(2U, col_bytes, b2, in, out);
+    StoreXorPairAvx2(3U, col_bytes, b3, in, out);
+}
+
+__attribute__((target("avx2"))) void
+ChaCha20Xor8BlocksAvx2(const std::array<std::uint32_t, 16>& base, std::uint32_t counter,
+                       const std::uint8_t* in, std::uint8_t* out) noexcept {
+    std::array<__m256i, 16> init{};
+    for (std::size_t i = 0; i < 16U; ++i) {
+        init[i] = _mm256_set1_epi32(static_cast<int>(base[i]));
+    }
+    init[12] = _mm256_set_epi32(static_cast<int>(counter + 7U), static_cast<int>(counter + 6U),
+                                static_cast<int>(counter + 5U), static_cast<int>(counter + 4U),
+                                static_cast<int>(counter + 3U), static_cast<int>(counter + 2U),
+                                static_cast<int>(counter + 1U), static_cast<int>(counter));
+
+    const __m256i rot16 = _mm256_set_epi8(
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    const __m256i rot8 = _mm256_set_epi8(
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3,
+        14, 13, 12, 15, 10, 9, 8, 11, 6, 5, 4, 7, 2, 1, 0, 3);
+
+    auto x = init;
+    for (int i = 0; i < 10; ++i) {
+        QuarterRound8xAvx2(x[0], x[4], x[8], x[12], rot16, rot8);
+        QuarterRound8xAvx2(x[1], x[5], x[9], x[13], rot16, rot8);
+        QuarterRound8xAvx2(x[2], x[6], x[10], x[14], rot16, rot8);
+        QuarterRound8xAvx2(x[3], x[7], x[11], x[15], rot16, rot8);
+
+        QuarterRound8xAvx2(x[0], x[5], x[10], x[15], rot16, rot8);
+        QuarterRound8xAvx2(x[1], x[6], x[11], x[12], rot16, rot8);
+        QuarterRound8xAvx2(x[2], x[7], x[8], x[13], rot16, rot8);
+        QuarterRound8xAvx2(x[3], x[4], x[9], x[14], rot16, rot8);
+    }
+    for (std::size_t i = 0; i < 16U; ++i) {
+        x[i] = _mm256_add_epi32(x[i], init[i]);
+    }
+
+    StoreXor8xAvx2(x[0], x[1], x[2], x[3], 0U, in, out);
+    StoreXor8xAvx2(x[4], x[5], x[6], x[7], 16U, in, out);
+    StoreXor8xAvx2(x[8], x[9], x[10], x[11], 32U, in, out);
+    StoreXor8xAvx2(x[12], x[13], x[14], x[15], 48U, in, out);
+}
+#endif
 #elif defined(__aarch64__)
 template <int R>
 inline uint32x4_t Rotl32Neon(uint32x4_t v) noexcept {
@@ -276,6 +402,18 @@ void ChaCha20Xor(const AeadKey& key, std::uint32_t counter, const AeadNonce& non
             LoadLe32(nonce.data() + 4U),
             LoadLe32(nonce.data() + 8U),
         };
+        while (offset + 512U <= in.size()) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+            static const bool use_avx2 = DetectAvx2();
+            if (use_avx2) {
+                ChaCha20Xor8BlocksAvx2(base, counter, in.data() + offset, out.data() + offset);
+                counter += 8U;
+                offset += 512U;
+                continue;
+            }
+#endif
+            break;
+        }
         while (offset + 256U <= in.size()) {
 #if defined(__x86_64__) || defined(_M_X64)
             ChaCha20Xor4BlocksSse2(base, counter, in.data() + offset, out.data() + offset);

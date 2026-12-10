@@ -147,6 +147,8 @@ std::string SerializeSnapshotJson(const pigeon::SessionSnapshot& s) {
             << "\"etaSeconds\":" << t.eta_seconds << ","
             << "\"retryAttempt\":" << t.retry_attempt << ","
             << "\"canRetry\":" << (t.can_retry ? "true" : "false") << ","
+            << "\"canPause\":" << (t.can_pause ? "true" : "false") << ","
+            << "\"canResume\":" << (t.can_resume ? "true" : "false") << ","
             << "\"isText\":" << (t.is_text ? "true" : "false") << ","
             << "\"textContent\":\"" << JsonEscape(t.text_content) << "\","
             << "\"primaryPath\":\"";
@@ -481,6 +483,36 @@ Java_app_pigeon_PigeonBridge_nativeCancelTransfer(JNIEnv*, jobject, jlong j_tran
     }
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_app_pigeon_PigeonBridge_nativePauseTransfer(JNIEnv*, jobject, jlong j_transfer_id) {
+    if (auto sess = AcquireSession()) {
+        return sess->PauseTransfer(static_cast<std::uint64_t>(j_transfer_id)).has_value()
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_app_pigeon_PigeonBridge_nativeResumeTransfer(JNIEnv*, jobject, jlong j_transfer_id) {
+    if (auto sess = AcquireSession()) {
+        return sess->ResumeTransfer(static_cast<std::uint64_t>(j_transfer_id)).has_value()
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_app_pigeon_PigeonBridge_nativeRetryTransfer(JNIEnv*, jobject, jlong j_transfer_id) {
+    if (auto sess = AcquireSession()) {
+        return sess->RetryTransfer(static_cast<std::uint64_t>(j_transfer_id)).has_value()
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_app_pigeon_PigeonBridge_nativeRequestPair(
     JNIEnv* env, jobject, jstring j_ip, jint j_port, jstring j_peer_name) {
     auto sess = AcquireSession();
@@ -493,6 +525,22 @@ extern "C" JNIEXPORT jlong JNICALL Java_app_pigeon_PigeonBridge_nativeRequestPai
     }
     auto res = sess->RequestPair(pigeon::Endpoint{*ip, static_cast<std::uint16_t>(j_port)},
                                  JStringToUtf8(env, j_peer_name));
+    return res.has_value() ? static_cast<jlong>(*res) : -1;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_app_pigeon_PigeonBridge_nativeRequestPairPinned(
+    JNIEnv* env, jobject, jstring j_ip, jint j_port, jstring j_peer_name, jstring j_fp_hex) {
+    auto sess = AcquireSession();
+    if (!sess) {
+        return -1;
+    }
+    auto ip = pigeon::IpAddress::Parse(JStringToUtf8(env, j_ip));
+    if (!ip) {
+        return -1;
+    }
+    const auto fp = HexToFingerprint(JStringToUtf8(env, j_fp_hex));
+    auto res = sess->RequestPair(pigeon::Endpoint{*ip, static_cast<std::uint16_t>(j_port)},
+                                 JStringToUtf8(env, j_peer_name), fp);
     return res.has_value() ? static_cast<jlong>(*res) : -1;
 }
 
@@ -522,6 +570,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_app_pigeon_PigeonBridge_nativeAddPeerB
     }
     auto res = sess->AddPeerByIp(JStringToUtf8(env, j_ip), static_cast<std::uint16_t>(j_port),
                                  JStringToUtf8(env, j_name));
+    if (!res) {
+        return env->NewStringUTF(res.error().message.c_str());
+    }
+    return env->NewStringUTF("");
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_app_pigeon_PigeonBridge_nativeAddPeerPinned(
+    JNIEnv* env, jobject, jstring j_ip, jint j_port, jstring j_name, jstring j_fp_hex) {
+    auto sess = AcquireSession();
+    if (!sess) {
+        return env->NewStringUTF("Session not started");
+    }
+    const auto fp = HexToFingerprint(JStringToUtf8(env, j_fp_hex));
+    auto res = sess->AddPeerByIp(JStringToUtf8(env, j_ip), static_cast<std::uint16_t>(j_port),
+                                 JStringToUtf8(env, j_name), fp);
     if (!res) {
         return env->NewStringUTF(res.error().message.c_str());
     }

@@ -25,6 +25,8 @@ std::string_view StatusLabel(TransferStatus s) noexcept {
         return "Declined";
     case TransferStatus::Cancelled:
         return "Cancelled";
+    case TransferStatus::Paused:
+        return "Paused";
     case TransferStatus::Failed:
     default:
         return "Failed";
@@ -38,6 +40,7 @@ ColorRgba StatusColor(TransferStatus s, const ThemePalette& p) noexcept {
     case TransferStatus::Completed:
         return p.status_done;
     case TransferStatus::PendingAccept:
+    case TransferStatus::Paused:
         return p.status_warning;
     case TransferStatus::Declined:
     case TransferStatus::Failed:
@@ -166,11 +169,15 @@ void PigeonApp::DrawToolbar(SkCanvas* canvas, SkRect area, const SessionSnapshot
     const bool has_peer =
         (active_section_ == SidebarSection::Nearby) && selected_row_.has_value() &&
         (*selected_row_ < FilteredPeers(snap).size());
+    const bool has_tx_row = (active_section_ == SidebarSection::Transfers) &&
+                            selected_row_.has_value() && (*selected_row_ < snap.transfers.size());
     const bool has_active_tx =
-        (active_section_ == SidebarSection::Transfers) && selected_row_.has_value() &&
-        (*selected_row_ < snap.transfers.size()) &&
+        has_tx_row &&
         (snap.transfers[*selected_row_].status == TransferStatus::Transferring ||
-         snap.transfers[*selected_row_].status == TransferStatus::PendingAccept);
+         snap.transfers[*selected_row_].status == TransferStatus::PendingAccept ||
+         snap.transfers[*selected_row_].status == TransferStatus::Paused);
+    const bool can_pause_tx = has_tx_row && snap.transfers[*selected_row_].can_pause;
+    const bool can_resume_tx = has_tx_row && snap.transfers[*selected_row_].can_resume;
 
     toolbar_buttons_ = {
         ToolbarButtonDef{IconId::Send, "Send Files...", {}, true, has_peer, palette_.text_on_accent},
@@ -178,10 +185,19 @@ void PigeonApp::DrawToolbar(SkCanvas* canvas, SkRect area, const SessionSnapshot
         ToolbarButtonDef{IconId::FileText, "Send Text / Clipboard... (Ctrl+T)", {}, false, has_peer,
                          palette_.icon_blue},
         ToolbarButtonDef{IconId::Plus, "Add Device by IP...", {}, false, true, palette_.icon_blue},
+        ToolbarButtonDef{IconId::QrCode, "My QR Code...", {}, false, true, palette_.icon_blue},
         ToolbarButtonDef{IconId::Refresh, "Refresh Nearby Devices", {}, false, true,
                          palette_.icon_teal},
         ToolbarButtonDef{IconId::Shield, "Pair Selected Device", {}, false, has_peer,
                          palette_.icon_green},
+        ToolbarButtonDef{can_resume_tx ? IconId::Play : IconId::Pause,
+                         can_resume_tx ? "Resume Transfer"
+                                       : (can_pause_tx ? "Pause Transfer"
+                                                       : "Pause / Resume Transfer"),
+                         {},
+                         false,
+                         can_pause_tx || can_resume_tx,
+                         can_resume_tx ? palette_.icon_green : palette_.status_warning},
         ToolbarButtonDef{IconId::Close, "Cancel Transfer", {}, false, has_active_tx,
                          palette_.icon_red},
         ToolbarButtonDef{IconId::Settings, "Settings...", {}, false, true, palette_.text_secondary},
@@ -191,7 +207,7 @@ void PigeonApp::DrawToolbar(SkCanvas* canvas, SkRect area, const SessionSnapshot
     const float btn_sz = 32.0F;
     const float btn_y = area.centerY() - btn_sz * 0.5F;
     for (std::size_t i = 0; i < toolbar_buttons_.size(); ++i) {
-        if (i == 3U || i == 7U) {
+        if (i == 3U || i == 9U) {
             SkPaint sep;
             sep.setColor(ToSkColor(palette_.border_subtle));
             canvas->drawLine(x + 3.0F, area.top() + 7.0F, x + 3.0F, area.bottom() - 7.0F, sep);

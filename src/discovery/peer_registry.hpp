@@ -32,7 +32,8 @@ public:
     bool OnDiscoveryPacket(const DiscoveryPacket& pkt, const IpAddress& source_ip,
                            std::chrono::steady_clock::time_point now);
     void AddManualPeer(const Endpoint& tcp_endpoint, std::string display_name,
-                       std::chrono::steady_clock::time_point now);
+                       std::chrono::steady_clock::time_point now,
+                       std::optional<Fingerprint> pinned_fp = std::nullopt);
     void UpdatePeerIdentity(const Endpoint& tcp_endpoint, const Fingerprint& fp,
                             std::string display_name, DevicePlatform platform,
                             std::chrono::steady_clock::time_point now);

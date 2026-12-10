@@ -3,9 +3,12 @@
 #include "crypto/sha256.hpp"
 #include "protocol/message_codec.hpp"
 #include "protocol/path_sanitizer.hpp"
+#include "transfer/block_pipeline.hpp"
 
 #include <chrono>
 #include <format>
+#include <optional>
+#include <thread>
 
 namespace pigeon {
 
@@ -142,11 +145,14 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
         }
     }
 
+    (void)channel.SetTransferTimeouts(std::chrono::seconds(60));
+
     std::vector<std::unique_ptr<FileSink>> sinks;
     sinks.reserve(file_count);
     std::vector<Sha256> per_file_hasher(file_count);
     AcceptMessage accept_msg;
-    std::vector<std::byte> prefix_buf(kMaxFileChunkBytes);
+    constexpr std::size_t kIoBlockBytes = 1024U * 1024U;
+    std::vector<std::byte> prefix_buf(kIoBlockBytes);
 
     std::size_t open_file_idx = 0;
     for (std::size_t entry_i = 0; entry_i < offer->manifest.entries.size(); ++entry_i) {
@@ -176,7 +182,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
             while (hashed < existing) {
                 const std::uint64_t rem = existing - hashed;
                 const std::size_t take =
-                    rem < kMaxFileChunkBytes ? static_cast<std::size_t>(rem) : kMaxFileChunkBytes;
+                    rem < prefix_buf.size() ? static_cast<std::size_t>(rem) : prefix_buf.size();
                 auto got = sink->ReadPrefix(hashed, std::span<std::byte>(prefix_buf.data(), take));
                 if (!got || *got == 0U) {
                     ok = false;
@@ -227,11 +233,351 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
     const std::uint64_t total_bytes = offer->manifest.TotalBytes();
     std::uint64_t bytes_received = 0;
     SpeedEstimator speed_est;
-
     std::vector<std::uint8_t> rx_plaintext;
+
+    constexpr std::uint64_t kPipelineThresholdBytes = 2ULL * 1024ULL * 1024ULL;
+    if (total_bytes >= kPipelineThresholdBytes) {
+        struct RecvWorkItem {
+            enum class Kind : std::uint8_t { StartFresh, Resume, WriteData, CommitFile };
+            Kind kind{Kind::WriteData};
+            std::size_t file_idx{0};
+            std::uint64_t offset{0};
+            Sha256Digest sha256{};
+            std::string rel_path;
+            std::vector<std::uint8_t> data;
+        };
+
+        constexpr std::size_t kPipelineSlots = 4U;
+        BoundedQueue<std::vector<std::uint8_t>> free_q(kPipelineSlots);
+        BoundedQueue<RecvWorkItem> work_q(kPipelineSlots);
+        for (std::size_t i = 0; i < kPipelineSlots; ++i) {
+            std::vector<std::uint8_t> buf;
+            buf.reserve(kIoBlockBytes);
+            (void)free_q.Push(std::move(buf));
+        }
+
+        std::optional<Error> writer_err;
+        std::jthread writer([&]() {
+            RecvWorkItem item;
+            while (work_q.Pop(item)) {
+                auto& sink = sinks[item.file_idx];
+                auto& hasher = per_file_hasher[item.file_idx];
+                if (item.kind == RecvWorkItem::Kind::StartFresh) {
+                    if (auto sr = sink->SetWriteOffset(0U); !sr) {
+                        writer_err = sr.error();
+                        free_q.Abort();
+                        work_q.Abort();
+                        return;
+                    }
+                    hasher = Sha256{};
+                } else if (item.kind == RecvWorkItem::Kind::Resume) {
+                    if (auto sr = sink->SetWriteOffset(item.offset); !sr) {
+                        writer_err = sr.error();
+                        free_q.Abort();
+                        work_q.Abort();
+                        return;
+                    }
+                } else if (item.kind == RecvWorkItem::Kind::WriteData) {
+                    hasher.Update(item.data);
+                    const auto raw = std::as_bytes(std::span<const std::uint8_t>(item.data));
+                    if (auto w = sink->Write(raw); !w) {
+                        writer_err = w.error();
+                        free_q.Abort();
+                        work_q.Abort();
+                        return;
+                    }
+                    item.data.clear();
+                    (void)free_q.Push(std::move(item.data));
+                } else {
+                    const auto computed = hasher.Finalize();
+                    if (!ConstantTimeEqual(computed, item.sha256)) {
+                        writer_err = Error(ErrorCode::HashMismatch,
+                                           std::format("SHA-256 mismatch for {}", item.rel_path));
+                        free_q.Abort();
+                        work_q.Abort();
+                        return;
+                    }
+                    auto committed_path = sink->Commit();
+                    if (!committed_path) {
+                        writer_err = committed_path.error();
+                        free_q.Abort();
+                        work_q.Abort();
+                        return;
+                    }
+                    result.saved_paths.push_back(std::move(*committed_path));
+                }
+            }
+        });
+
+        auto abort_pipeline = [&]() {
+            free_q.Abort();
+            work_q.Abort();
+            if (writer.joinable()) {
+                writer.join();
+            }
+        };
+        auto drain_pipeline = [&]() {
+            work_q.Close();
+            if (writer.joinable()) {
+                writer.join();
+            }
+        };
+
+        std::size_t file_idx = 0;
+        for (std::size_t entry_i = 0; entry_i < offer->manifest.entries.size(); ++entry_i) {
+            const auto& entry = offer->manifest.entries.at(entry_i);
+            if (entry.is_dir) {
+                continue;
+            }
+            auto& sink = sinks[file_idx];
+            std::uint64_t file_bytes = 0;
+            bool file_started = false;
+            std::vector<std::uint8_t> write_buf;
+
+            auto flush_cur_buf = [&]() -> bool {
+                if (write_buf.empty()) {
+                    return true;
+                }
+                const bool ok = work_q.Push(RecvWorkItem{
+                    .kind = RecvWorkItem::Kind::WriteData,
+                    .file_idx = file_idx,
+                    .offset = 0,
+                    .sha256 = {},
+                    .rel_path = {},
+                    .data = std::move(write_buf),
+                });
+                write_buf.clear();
+                return ok;
+            };
+
+            while (true) {
+                if (cancel_flag.load(std::memory_order_acquire)) {
+                    abort_pipeline();
+                    abort_remaining(0U);
+                    SendControlBestEffort(channel,
+                                          CancelMessage{.reason = "Cancelled by receiver"});
+                    return MakeError(ErrorCode::Cancelled, "Transfer cancelled by receiver");
+                }
+
+                auto recv_res = channel.ReceiveInto(rx_plaintext);
+                if (!recv_res) {
+                    drain_pipeline();
+                    preserve_remaining(0U);
+                    if (writer_err.has_value()) {
+                        return std::unexpected(*writer_err);
+                    }
+                    return std::unexpected(recv_res.error());
+                }
+
+                if (rx_plaintext.size() >= 5U &&
+                    rx_plaintext[0] == static_cast<std::uint8_t>(MessageType::FileData)) {
+                    const std::uint32_t msg_fidx =
+                        (static_cast<std::uint32_t>(rx_plaintext[1]) << 24U) |
+                        (static_cast<std::uint32_t>(rx_plaintext[2]) << 16U) |
+                        (static_cast<std::uint32_t>(rx_plaintext[3]) << 8U) |
+                        static_cast<std::uint32_t>(rx_plaintext[4]);
+                    if (msg_fidx != file_idx) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError, "Out-of-order file_index");
+                    }
+                    if (!file_started) {
+                        if (!work_q.Push(RecvWorkItem{
+                                .kind = RecvWorkItem::Kind::StartFresh,
+                                .file_idx = file_idx,
+                                .offset = 0,
+                                .sha256 = {},
+                                .rel_path = {},
+                                .data = {},
+                            })) {
+                            abort_pipeline();
+                            abort_remaining(0U);
+                            return std::unexpected(
+                                writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                        }
+                        file_started = true;
+                    }
+                    const auto data_span = std::span<const std::uint8_t>(rx_plaintext).subspan(5U);
+                    if (file_bytes + data_span.size() > entry.size) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError,
+                                         "Received data exceeds file size");
+                    }
+                    if (write_buf.empty() && write_buf.capacity() == 0U) {
+                        if (!free_q.Pop(write_buf)) {
+                            abort_pipeline();
+                            abort_remaining(0U);
+                            return std::unexpected(
+                                writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                        }
+                    }
+                    write_buf.insert(write_buf.end(), data_span.begin(), data_span.end());
+                    if (write_buf.size() >= kIoBlockBytes) {
+                        if (!flush_cur_buf()) {
+                            abort_pipeline();
+                            abort_remaining(0U);
+                            SendControlBestEffort(channel,
+                                                  CancelMessage{.reason = "Disk write error"});
+                            return std::unexpected(
+                                writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                        }
+                    }
+                    file_bytes += data_span.size();
+                    bytes_received += data_span.size();
+                    speed_est.AddBytes(data_span.size());
+
+                    if (on_progress) {
+                        const std::uint64_t remaining =
+                            total_bytes > bytes_received ? (total_bytes - bytes_received) : 0U;
+                        on_progress(TransferProgress{
+                            .current_file_index = file_idx,
+                            .total_files = file_count,
+                            .current_file_name = entry.relative_path,
+                            .bytes_transferred = bytes_received,
+                            .total_bytes = total_bytes,
+                            .bytes_per_second = speed_est.BytesPerSecond(),
+                            .eta_seconds = speed_est.EtaSeconds(remaining),
+                        });
+                    }
+                    continue;
+                }
+
+                auto msg = DecodeMessage(rx_plaintext);
+                if (!msg) {
+                    drain_pipeline();
+                    preserve_remaining(0U);
+                    return std::unexpected(msg.error());
+                }
+
+                if (const auto* cancel = std::get_if<CancelMessage>(&*msg)) {
+                    if (cancel->reason == kTransferPausedReason) {
+                        (void)flush_cur_buf();
+                        drain_pipeline();
+                        preserve_remaining(0U);
+                        return MakeError(ErrorCode::Paused, "Transfer paused by sender");
+                    }
+                    abort_pipeline();
+                    abort_remaining(0U);
+                    return MakeError(ErrorCode::Cancelled,
+                                     cancel->reason.empty() ? "Cancelled by sender"
+                                                            : cancel->reason);
+                }
+
+                if (const auto* res_msg = std::get_if<FileResumeMessage>(&*msg)) {
+                    if (file_started || res_msg->file_index != file_idx ||
+                        res_msg->start_offset == 0U ||
+                        res_msg->start_offset != sink->ExistingSize() ||
+                        res_msg->start_offset >= entry.size) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
+                    }
+                    if (!work_q.Push(RecvWorkItem{
+                            .kind = RecvWorkItem::Kind::Resume,
+                            .file_idx = file_idx,
+                            .offset = res_msg->start_offset,
+                            .sha256 = {},
+                            .rel_path = {},
+                            .data = {},
+                        })) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return std::unexpected(
+                            writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                    }
+                    file_bytes = res_msg->start_offset;
+                    bytes_received += res_msg->start_offset;
+                    file_started = true;
+                    continue;
+                }
+
+                if (const auto* fin = std::get_if<FileEndMessage>(&*msg)) {
+                    if (!flush_cur_buf()) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        SendControlBestEffort(channel, CancelMessage{.reason = "Disk write error"});
+                        return std::unexpected(
+                            writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                    }
+                    if (fin->file_index != file_idx) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError, "Mismatched FileEnd file_index");
+                    }
+                    if (file_bytes != entry.size) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError,
+                                         "FileEnd received before expected byte count");
+                    }
+                    if (!work_q.Push(RecvWorkItem{
+                            .kind = RecvWorkItem::Kind::CommitFile,
+                            .file_idx = file_idx,
+                            .offset = 0,
+                            .sha256 = fin->sha256,
+                            .rel_path = entry.relative_path,
+                            .data = {},
+                        })) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return std::unexpected(
+                            writer_err.value_or(Error(ErrorCode::IoError, "Disk write error")));
+                    }
+                    break;
+                }
+
+                abort_pipeline();
+                abort_remaining(0U);
+                return MakeError(ErrorCode::ProtocolError,
+                                 "Unexpected message during file transfer");
+            }
+            ++file_idx;
+        }
+
+        auto done_msg = ReceiveDecodedMessage(channel);
+        if (!done_msg) {
+            drain_pipeline();
+            preserve_remaining(0U);
+            if (writer_err.has_value()) {
+                return std::unexpected(*writer_err);
+            }
+            return std::unexpected(done_msg.error());
+        }
+        if (const auto* cancel = std::get_if<CancelMessage>(&*done_msg)) {
+            if (cancel->reason == kTransferPausedReason) {
+                drain_pipeline();
+                preserve_remaining(0U);
+                return MakeError(ErrorCode::Paused, "Transfer paused by sender");
+            }
+            abort_pipeline();
+            abort_remaining(0U);
+            return MakeError(ErrorCode::Cancelled,
+                             cancel->reason.empty() ? "Cancelled by sender" : cancel->reason);
+        }
+        if (!std::holds_alternative<DoneMessage>(*done_msg)) {
+            abort_pipeline();
+            abort_remaining(0U);
+            return MakeError(ErrorCode::ProtocolError, "Expected Done after final file");
+        }
+        drain_pipeline();
+        if (writer_err.has_value()) {
+            abort_remaining(0U);
+            if (writer_err->code == ErrorCode::HashMismatch) {
+                SendControlBestEffort(channel, CancelMessage{.reason = "SHA-256 hash mismatch"});
+            } else {
+                SendControlBestEffort(channel, CancelMessage{.reason = "Disk write error"});
+            }
+            return std::unexpected(*writer_err);
+        }
+        if (auto res = SendControl(channel, DoneMessage{}); !res) {
+            return std::unexpected(res.error());
+        }
+        return result;
+    }
+
     std::vector<std::uint8_t> write_buf;
-    constexpr std::size_t kWriteCoalesceBytes = 1024U * 1024U;
-    write_buf.reserve(kWriteCoalesceBytes);
+    write_buf.reserve(kIoBlockBytes);
 
     std::size_t file_idx = 0;
     for (std::size_t entry_i = 0; entry_i < offer->manifest.entries.size(); ++entry_i) {
@@ -296,7 +642,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                 }
                 hasher.Update(data_span);
                 write_buf.insert(write_buf.end(), data_span.begin(), data_span.end());
-                if (write_buf.size() >= kWriteCoalesceBytes) {
+                if (write_buf.size() >= kIoBlockBytes) {
                     if (auto w = flush_write_buf(); !w) {
                         abort_remaining(file_idx);
                         SendControlBestEffort(channel, CancelMessage{.reason = "Disk write error"});
@@ -331,6 +677,11 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
             }
 
             if (const auto* cancel = std::get_if<CancelMessage>(&*msg)) {
+                if (cancel->reason == kTransferPausedReason) {
+                    (void)flush_write_buf();
+                    preserve_remaining(file_idx);
+                    return MakeError(ErrorCode::Paused, "Transfer paused by sender");
+                }
                 abort_remaining(file_idx);
                 return MakeError(ErrorCode::Cancelled,
                                  cancel->reason.empty() ? "Cancelled by sender" : cancel->reason);

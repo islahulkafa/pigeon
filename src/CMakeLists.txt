@@ -51,6 +51,8 @@ add_library(pigeon_core STATIC
     trust/identity_store.cpp
     trust/trust_store.cpp
     trust/pairing_code.cpp
+    trust/connect_uri.cpp
+    trust/qr_code.cpp
     session/settings.cpp
     session/history_store.cpp
     session/session.cpp
@@ -129,11 +131,13 @@ if(NOT ANDROID)
             ui/platform/win32_window.cpp
             ui/platform/d3d12_skia_backend.cpp
             ui/platform/windows_integration.cpp
+            ui/platform/windows_toast.cpp
             ui/widgets/icons.cpp
             ui/widgets/widgets.cpp
             ui/dialogs/incoming_request_dialog.cpp
             ui/dialogs/pair_device_dialog.cpp
             ui/dialogs/add_device_dialog.cpp
+            ui/dialogs/qr_code_dialog.cpp
             ui/dialogs/send_files_dialog.cpp
             ui/dialogs/send_text_dialog.cpp
             ui/dialogs/settings_dialog.cpp
@@ -143,6 +147,7 @@ if(NOT ANDROID)
             ui/app_input.cpp
             ui/app_dialogs.cpp
             ui/main.cpp
+            ui/pigeon.rc
         )
         target_compile_features(pigeon PRIVATE cxx_std_23)
         target_include_directories(pigeon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -154,6 +159,8 @@ if(NOT ANDROID)
                 advapi32
                 dwmapi
                 dxguid
+                propsys
+                runtimeobject
                 shell32
                 uuid
                 pigeon_warnings

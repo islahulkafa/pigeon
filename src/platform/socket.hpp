@@ -49,6 +49,7 @@ public:
     [[nodiscard]] Result<void> SetRecvTimeout(std::chrono::milliseconds timeout);
     [[nodiscard]] Result<void> SetSendTimeout(std::chrono::milliseconds timeout);
     [[nodiscard]] Result<void> SetBufferSizes(int send_bytes, int recv_bytes);
+    [[nodiscard]] Result<void> SetKeepAlive(bool enabled);
     [[nodiscard]] Result<void> JoinMulticastV4(const IpAddress& group,
                                                const IpAddress& iface = IpAddress::AnyV4());
     [[nodiscard]] Result<void> SetMulticastInterfaceV4(const IpAddress& iface);

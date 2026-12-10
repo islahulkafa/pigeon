@@ -318,6 +318,35 @@ object PigeonIcons {
             }
         }
     }
+
+    val QrCode: ImageVector by lazy {
+        strokeIcon("QrCode") {
+            strokePath {
+                moveTo(3.5f, 3.5f)
+                horizontalLineTo(10f)
+                verticalLineTo(10f)
+                horizontalLineTo(3.5f)
+                close()
+                moveTo(14f, 3.5f)
+                horizontalLineTo(20.5f)
+                verticalLineTo(10f)
+                horizontalLineTo(14f)
+                close()
+                moveTo(3.5f, 14f)
+                horizontalLineTo(10f)
+                verticalLineTo(20.5f)
+                horizontalLineTo(3.5f)
+                close()
+                moveTo(14f, 14f)
+                horizontalLineTo(17.5f)
+                moveTo(14f, 17.5f)
+                verticalLineTo(20.5f)
+                moveTo(17.5f, 17.5f)
+                horizontalLineTo(20.5f)
+                verticalLineTo(20.5f)
+            }
+        }
+    }
 }
 
 @Composable

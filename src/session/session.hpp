@@ -69,14 +69,19 @@ public:
 
     void RespondTransfer(std::uint64_t request_id, ReceiveDecision decision);
     void CancelTransfer(std::uint64_t transfer_id);
+    [[nodiscard]] Result<void> PauseTransfer(std::uint64_t transfer_id);
+    [[nodiscard]] Result<void> ResumeTransfer(std::uint64_t transfer_id);
 
-    [[nodiscard]] Result<std::uint64_t> RequestPair(const Endpoint& target, std::string peer_name);
+    [[nodiscard]] Result<std::uint64_t>
+    RequestPair(const Endpoint& target, std::string peer_name,
+                std::optional<Fingerprint> expected_fp = std::nullopt);
     void RespondPair(std::uint64_t request_id, bool accepted);
     [[nodiscard]] Result<bool> RemoveTrustedDevice(const Fingerprint& fp);
 
     void SetDiscoverable(bool enabled);
-    [[nodiscard]] Result<void> AddPeerByIp(std::string_view ip, std::uint16_t port,
-                                           std::string display_name = {});
+    [[nodiscard]] Result<void>
+    AddPeerByIp(std::string_view ip, std::uint16_t port, std::string display_name = {},
+                std::optional<Fingerprint> expected_fp = std::nullopt);
     [[nodiscard]] Result<void> UpdateSettings(SessionSettings updated);
     void ClearHistory();
     void TriggerDiscoveryRefresh();
@@ -99,15 +104,23 @@ private:
     struct ActiveTransferRecord {
         TransferSnapshot snapshot;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::shared_ptr<std::atomic<bool>> pause_flag;
         Endpoint target{};
         std::optional<Fingerprint> expected_fp;
         std::vector<std::filesystem::path> source_paths;
+        TransferManifest custom_manifest;
+        std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> custom_sources;
     };
 
     void EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
                           std::optional<Fingerprint> expected_fp,
                           std::string peer_name,
                           std::vector<std::filesystem::path> paths);
+
+    void EnqueueSendCustomSources(
+        std::uint64_t transfer_id, Endpoint target, std::optional<Fingerprint> expected_fp,
+        std::string peer_name, TransferManifest manifest,
+        std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> sources_box);
 
     void EventLoop(std::stop_token stop_token);
     void HandleIncomingConnection(NativeSocket client_sock, Endpoint remote_ep);

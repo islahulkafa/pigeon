@@ -1,7 +1,9 @@
 #include "ui/app.hpp"
 
 #include "core/version.hpp"
+#include "protocol/message_codec.hpp"
 #include "ui/layout/ipc_codec.hpp"
+#include "ui/layout/toast_codec.hpp"
 
 #include "include/core/SkFontStyle.h"
 #include "include/core/SkTypeface.h"
@@ -83,12 +85,23 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
             window_.ShowAndRestore();
         }
     };
-    cb.on_tray_activate = [this]() { window_.RequestRedraw(); };
+    cb.on_tray_activate = [this]() {
+        CheckPendingRequests();
+        window_.RequestRedraw();
+    };
+    cb.on_toast_action = [this](std::string args) { HandleToastAction(args); };
     cb.on_tray_command = [this](std::uint32_t cmd) { OnTrayCommand(cmd); };
     cb.on_close_requested = [this]() {
         SaveUiStateNow();
         if (!force_exit_ && settings_.stay_discoverable_in_tray) {
-            window_.ShowTrayBalloon(L"Pigeon", L"Running in system tray and staying discoverable.");
+            window_.ShowToast(ToastSpec{
+                .tag = "tray",
+                .title = "Pigeon",
+                .body = "Running in system tray and staying discoverable.",
+                .launch_args = "show_main:0",
+                .silent = true,
+                .buttons = {},
+            });
             return true;
         }
         return false;
@@ -156,6 +169,7 @@ void PigeonApp::Shutdown() noexcept {
     CloseSecondaryHost(incoming_host_);
     CloseSecondaryHost(pair_host_);
     CloseSecondaryHost(add_device_host_);
+    CloseSecondaryHost(qr_host_);
     CloseSecondaryHost(send_files_host_);
     CloseSecondaryHost(send_text_host_);
     CloseSecondaryHost(settings_host_);
@@ -277,27 +291,53 @@ void PigeonApp::OnWakeFromSession() {
             if (changed) {
                 notified_transfer_states_[t.id] = t.status;
                 if (!fg && settings_.stay_discoverable_in_tray) {
-                    auto to_wide = [](std::string_view utf8) {
-                        if (utf8.empty()) {
-                            return std::wstring{};
-                        }
-                        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                                                          static_cast<int>(utf8.size()), nullptr, 0);
-                        std::wstring w(static_cast<std::size_t>(std::max(0, n)), L'\0');
-                        if (n > 0) {
-                            MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                                                static_cast<int>(utf8.size()), w.data(), n);
-                        }
-                        return w;
-                    };
+                    const std::string id_str = std::to_string(t.id);
                     if (t.status == TransferStatus::Completed) {
-                        window_.ShowTrayBalloon(
-                            L"Transfer Complete",
-                            L"Completed transfer with " + to_wide(t.peer_name) + L".");
+                        ToastSpec spec{
+                            .tag = "tx_" + id_str,
+                            .title = "Transfer Complete",
+                            .body = {},
+                            .launch_args = "show_transfers:" + id_str,
+                            .silent = false,
+                            .buttons = {},
+                        };
+                        if (t.direction == TransferDirection::Receive && t.is_text &&
+                            !t.text_content.empty()) {
+                            spec.title = "Received Text from " + t.peer_name;
+                            spec.body = t.text_content.size() > 140U
+                                            ? t.text_content.substr(0U, 137U) + "..."
+                                            : t.text_content;
+                            spec.buttons.push_back(
+                                ToastButton{"Copy", "copy_text:" + id_str});
+                            if (IsHttpUrl(t.text_content)) {
+                                spec.buttons.push_back(
+                                    ToastButton{"Open Link", "open_url:" + id_str});
+                            }
+                        } else if (t.direction == TransferDirection::Receive &&
+                                   !t.saved_paths.empty()) {
+                            spec.body = std::format("Received {} file(s) from {}.", t.file_count,
+                                                    t.peer_name);
+                            spec.buttons.push_back(
+                                ToastButton{"Open File", "open_file:" + id_str});
+                            spec.buttons.push_back(
+                                ToastButton{"Show in Folder", "open_folder:" + id_str});
+                        } else {
+                            spec.body = std::format("Completed transfer with {}.", t.peer_name);
+                        }
+                        window_.ShowToast(spec);
                     } else if (t.status == TransferStatus::Failed) {
-                        window_.ShowTrayBalloon(
-                            L"Transfer Failed",
-                            L"Transfer with " + to_wide(t.peer_name) + L" failed.");
+                        ToastSpec spec{
+                            .tag = "tx_" + id_str,
+                            .title = "Transfer Failed",
+                            .body = std::format("Transfer with {} failed.", t.peer_name),
+                            .launch_args = "show_transfers:" + id_str,
+                            .silent = false,
+                            .buttons = {},
+                        };
+                        if (t.can_retry) {
+                            spec.buttons.push_back(ToastButton{"Retry", "retry_tx:" + id_str});
+                        }
+                        window_.ShowToast(spec);
                     }
                 }
             }
@@ -308,8 +348,21 @@ void PigeonApp::OnWakeFromSession() {
         last_auto_copy_seq_ = snapshot_->auto_copy_seq;
         if (!snapshot_->auto_copy_text.empty()) {
             Win32Window::SetClipboardText(window_.Hwnd(), snapshot_->auto_copy_text);
-            if (window_.IsMinimized() && settings_.stay_discoverable_in_tray) {
-                window_.ShowTrayBalloon(L"Pigeon", L"Copied received text to clipboard.");
+            if (!window_.IsForeground() && settings_.stay_discoverable_in_tray) {
+                ToastSpec spec{
+                    .tag = "autocopy",
+                    .title = "Copied to Clipboard",
+                    .body = snapshot_->auto_copy_text.size() > 140U
+                                ? snapshot_->auto_copy_text.substr(0U, 137U) + "..."
+                                : snapshot_->auto_copy_text,
+                    .launch_args = "show_transfers:0",
+                    .silent = false,
+                    .buttons = {},
+                };
+                if (IsHttpUrl(snapshot_->auto_copy_text)) {
+                    spec.buttons.push_back(ToastButton{"Open Link", "open_autocopy_url:0"});
+                }
+                window_.ShowToast(spec);
             }
         }
     }
@@ -326,29 +379,187 @@ void PigeonApp::CheckPendingRequests() {
     if (!snapshot_) {
         return;
     }
+    if (last_notified_request_id_ != 0U) {
+        const bool still_pending = std::any_of(
+            snapshot_->pending_requests.begin(), snapshot_->pending_requests.end(),
+            [this](const PendingRequestSnapshot& r) {
+                return r.request_id == last_notified_request_id_;
+            });
+        if (!still_pending) {
+            window_.DismissToast("req_" + std::to_string(last_notified_request_id_));
+            last_notified_request_id_ = 0;
+        }
+    }
     if (snapshot_->pending_requests.empty()) {
         active_prompt_request_id_ = 0;
         return;
     }
     const auto& req = snapshot_->pending_requests.front();
+    if (!window_.IsForeground()) {
+        if (settings_.stay_discoverable_in_tray && req.request_id != last_notified_request_id_) {
+            last_notified_request_id_ = req.request_id;
+            const std::string id_str = std::to_string(req.request_id);
+            ToastSpec spec{
+                .tag = "req_" + id_str,
+                .title = {},
+                .body = {},
+                .launch_args = "show_request:" + id_str,
+                .silent = false,
+                .buttons = {},
+            };
+            if (req.is_pair_request) {
+                spec.title = "Pair Request from " + req.peer_name;
+                spec.body = req.pairing_code.empty()
+                                ? "A nearby device wants to pair."
+                                : std::format("Pairing code: {}", req.pairing_code);
+                spec.buttons.push_back(ToastButton{"Accept", "accept_pair:" + id_str});
+                spec.buttons.push_back(ToastButton{"Decline", "decline_pair:" + id_str});
+            } else if (req.is_text_request) {
+                spec.title = "Incoming Text from " + req.peer_name;
+                spec.body = req.text_content.size() > 140U
+                                ? req.text_content.substr(0U, 137U) + "..."
+                                : req.text_content;
+                if (IsHttpUrl(req.text_content)) {
+                    spec.buttons.push_back(ToastButton{"Open Link", "open_text_url:" + id_str});
+                }
+                spec.buttons.push_back(ToastButton{"Copy", "accept_text:" + id_str});
+                spec.buttons.push_back(ToastButton{"Decline", "decline_tx:" + id_str});
+            } else {
+                const std::size_t fc = req.manifest.FileCount();
+                spec.title = std::format("{} wants to send {} file(s)", req.peer_name, fc);
+                spec.body = std::format("Total size: {}", FormatBytes(req.manifest.TotalBytes()));
+                spec.buttons.push_back(ToastButton{"Accept", "accept_tx:" + id_str});
+                spec.buttons.push_back(ToastButton{"Decline", "decline_tx:" + id_str});
+            }
+            window_.ShowToast(spec);
+        }
+        return;
+    }
+
     if (req.request_id == active_prompt_request_id_) {
         return;
     }
+    window_.DismissToast("req_" + std::to_string(req.request_id));
     active_prompt_request_id_ = req.request_id;
-    if (!window_.IsForeground() && settings_.stay_discoverable_in_tray &&
-        req.request_id != last_notified_request_id_) {
-        last_notified_request_id_ = req.request_id;
-        window_.ShowTrayBalloon(
-            L"Incoming Pigeon Request",
-            req.is_pair_request ? L"A nearby device wants to pair."
-                                : (req.is_text_request ? L"Incoming text snippet waiting."
-                                                       : L"Incoming file transfer waiting."));
-    }
     if (req.is_pair_request) {
         OpenPairDialog(req);
     } else {
         OpenIncomingDialog(req);
     }
+}
+
+void PigeonApp::HandleToastAction(std::string_view raw_args) {
+    const auto parsed = ParseToastArguments(raw_args);
+    if (!parsed.has_value()) {
+        window_.ShowAndRestore();
+        return;
+    }
+    const std::string& verb = parsed->verb;
+    const std::uint64_t id = parsed->id;
+
+    if (verb == "accept_tx") {
+        window_.DismissToast("req_" + std::to_string(id));
+        session_.RespondTransfer(id, ReceiveDecision::Accept());
+        return;
+    }
+    if (verb == "decline_tx") {
+        window_.DismissToast("req_" + std::to_string(id));
+        session_.RespondTransfer(id, ReceiveDecision::Decline("Declined by user"));
+        return;
+    }
+    if (verb == "accept_text" || verb == "open_text_url") {
+        window_.DismissToast("req_" + std::to_string(id));
+        if (snapshot_) {
+            for (const auto& req : snapshot_->pending_requests) {
+                if (req.request_id == id && req.is_text_request) {
+                    Win32Window::SetClipboardText(window_.Hwnd(), req.text_content);
+                    if (verb == "open_text_url" && IsHttpUrl(req.text_content)) {
+                        Win32Window::OpenUrlDefault(window_.Hwnd(), req.text_content);
+                    }
+                    break;
+                }
+            }
+        }
+        session_.RespondTransfer(id, ReceiveDecision::Accept());
+        return;
+    }
+    if (verb == "accept_pair") {
+        window_.DismissToast("req_" + std::to_string(id));
+        session_.RespondPair(id, true);
+        return;
+    }
+    if (verb == "decline_pair") {
+        window_.DismissToast("req_" + std::to_string(id));
+        session_.RespondPair(id, false);
+        return;
+    }
+    if (verb == "show_request") {
+        window_.ShowAndRestore();
+        CheckPendingRequests();
+        window_.RequestRedraw();
+        return;
+    }
+    if (verb == "open_file" || verb == "open_folder") {
+        std::optional<std::filesystem::path> target_path;
+        if (snapshot_) {
+            for (const auto& t : snapshot_->transfers) {
+                if (t.id == id && !t.saved_paths.empty()) {
+                    target_path = t.saved_paths.front();
+                    break;
+                }
+            }
+            if (!target_path.has_value()) {
+                for (const auto& h : snapshot_->history) {
+                    if (h.id == id && !h.primary_path.empty()) {
+                        target_path = std::filesystem::path(
+                            std::u8string(h.primary_path.begin(), h.primary_path.end()));
+                        break;
+                    }
+                }
+            }
+        }
+        if (target_path.has_value()) {
+            if (verb == "open_file") {
+                Win32Window::OpenFileDefault(window_.Hwnd(), *target_path);
+            } else {
+                Win32Window::RevealInExplorer(window_.Hwnd(), *target_path);
+            }
+        }
+        return;
+    }
+    if (verb == "copy_text" || verb == "open_url") {
+        if (snapshot_) {
+            for (const auto& t : snapshot_->transfers) {
+                if (t.id == id && t.is_text) {
+                    if (verb == "open_url" && IsHttpUrl(t.text_content)) {
+                        Win32Window::OpenUrlDefault(window_.Hwnd(), t.text_content);
+                    } else {
+                        Win32Window::SetClipboardText(window_.Hwnd(), t.text_content);
+                    }
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    if (verb == "open_autocopy_url") {
+        if (snapshot_ && IsHttpUrl(snapshot_->auto_copy_text)) {
+            Win32Window::OpenUrlDefault(window_.Hwnd(), snapshot_->auto_copy_text);
+        }
+        return;
+    }
+    if (verb == "retry_tx") {
+        (void)session_.RetryTransfer(id);
+        return;
+    }
+    if (verb == "show_transfers") {
+        active_section_ = SidebarSection::Transfers;
+        window_.ShowAndRestore();
+        window_.RequestRedraw();
+        return;
+    }
+    window_.ShowAndRestore();
+    window_.RequestRedraw();
 }
 
 void PigeonApp::ApplyThemeMode(ThemeMode mode) {

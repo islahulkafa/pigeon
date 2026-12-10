@@ -26,6 +26,9 @@ struct NoiseCipherState {
     [[nodiscard]] Result<void>
     EncryptWithAdInto(std::span<const std::uint8_t> ad, std::span<const std::uint8_t> plaintext,
                       std::vector<std::uint8_t>& out, std::size_t out_offset = 0);
+    [[nodiscard]] Result<std::size_t>
+    EncryptWithAdAppend(std::span<const std::uint8_t> ad, std::span<const std::uint8_t> plaintext,
+                        std::vector<std::uint8_t>& out, std::size_t header_bytes = 0);
     [[nodiscard]] Result<void>
     DecryptWithAdInto(std::span<const std::uint8_t> ad, std::span<const std::uint8_t> ciphertext,
                       std::vector<std::uint8_t>& out);

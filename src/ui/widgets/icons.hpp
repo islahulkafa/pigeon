@@ -29,6 +29,9 @@ enum class IconId {
     ChevronDown,
     Close,
     FileText,
+    QrCode,
+    Pause,
+    Play,
 };
 
 void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color,

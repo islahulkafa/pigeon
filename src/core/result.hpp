@@ -19,6 +19,7 @@ enum class ErrorCode {
     HashMismatch,
     Timeout,
     Cancelled,
+    Paused,
     Declined,
     NotFound,
     PermissionDenied,

@@ -1,16 +1,15 @@
 #include "ui/dialogs/add_device_dialog.hpp"
 
+#include "trust/connect_uri.hpp"
 #include "ui/widgets/widgets.hpp"
 
 #include <cstdlib>
 
 namespace pigeon {
 
-void AddDeviceDialog::Open(
-    std::function<std::string(std::string_view ip, std::uint16_t port, std::string name)>
-        on_submit) {
+void AddDeviceDialog::Open(SubmitCallback on_submit) {
     on_submit_ = std::move(on_submit);
-    ip_input_.placeholder = "e.g. 192.168.1.42";
+    ip_input_.placeholder = "IP address or pigeon:// link";
     ip_input_.SetText({});
     ip_input_.Focus(false);
     port_input_.placeholder = "TCP Port";
@@ -37,18 +36,36 @@ TextInputState* AddDeviceDialog::FocusedInput() noexcept {
 }
 
 void AddDeviceDialog::TrySubmit() {
-    const unsigned long port = std::strtoul(port_input_.text.c_str(), nullptr, 10);
     if (ip_input_.text.empty()) {
-        error_text_ = "Enter an IP address";
+        error_text_ = "Enter an IP address or pigeon:// link";
         return;
     }
+    if (ip_input_.text.find("pigeon://") != std::string::npos) {
+        auto parsed = ParseConnectUri(ip_input_.text);
+        if (!parsed) {
+            error_text_ = parsed.error().message;
+            return;
+        }
+        std::string name =
+            name_input_.text.empty() ? parsed->device_name : name_input_.text;
+        if (on_submit_) {
+            error_text_ = on_submit_(parsed->endpoint.ip.ToString(), parsed->endpoint.port,
+                                     std::move(name), parsed->fingerprint);
+            if (error_text_.empty()) {
+                close_requested_ = true;
+            }
+        }
+        return;
+    }
+
+    const unsigned long port = std::strtoul(port_input_.text.c_str(), nullptr, 10);
     if (port == 0UL || port > 65535UL) {
         error_text_ = "Port must be 1..65535";
         return;
     }
     if (on_submit_) {
-        error_text_ =
-            on_submit_(ip_input_.text, static_cast<std::uint16_t>(port), name_input_.text);
+        error_text_ = on_submit_(ip_input_.text, static_cast<std::uint16_t>(port),
+                                 name_input_.text, std::nullopt);
         if (error_text_.empty()) {
             close_requested_ = true;
         }
@@ -63,7 +80,7 @@ void AddDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& f
     const UiRect body = ComputeDialogBodyRect(w, h);
     float y = body.y + 4.0F;
 
-    DrawTextBox(canvas, "IP Address", font_small, palette.text_secondary,
+    DrawTextBox(canvas, "IP Address or Pigeon Link", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
     y += 18.0F;
     ip_rect_ = SkRect::MakeXYWH(body.x, y, body.w, DialogMetrics::kInputH);
@@ -164,6 +181,13 @@ void AddDeviceDialog::OnKey(std::uint32_t vk, bool down, bool ctrl, bool shift) 
 void AddDeviceDialog::OnChar(std::uint32_t codepoint) {
     if (auto* inp = FocusedInput(); inp != nullptr) {
         inp->InsertChar(codepoint);
+        error_text_.clear();
+    }
+}
+
+void AddDeviceDialog::InsertText(std::string_view utf8) {
+    if (auto* inp = FocusedInput(); inp != nullptr && !utf8.empty()) {
+        inp->InsertText(utf8);
         error_text_.clear();
     }
 }

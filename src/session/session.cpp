@@ -366,6 +366,13 @@ void Session::HandleIncomingConnection(NativeSocket client_sock, Endpoint remote
 
     {
         std::scoped_lock lock(state_mu_);
+        std::erase_if(transfers_, [&](const ActiveTransferRecord& rec) {
+            return rec.snapshot.direction == TransferDirection::Receive &&
+                   rec.snapshot.status == TransferStatus::Paused &&
+                   rec.snapshot.peer_fingerprint == remote_fp &&
+                   rec.snapshot.file_count == file_count &&
+                   rec.snapshot.total_bytes == total_bytes;
+        });
         transfers_.insert(transfers_.begin(),
                           ActiveTransferRecord{
                               .snapshot =
@@ -384,6 +391,8 @@ void Session::HandleIncomingConnection(NativeSocket client_sock, Endpoint remote
                                       .eta_seconds = -1,
                                       .retry_attempt = 0,
                                       .can_retry = false,
+                                      .can_pause = false,
+                                      .can_resume = false,
                                       .error_message = {},
                                       .is_text = false,
                                       .text_content = {},
@@ -391,9 +400,12 @@ void Session::HandleIncomingConnection(NativeSocket client_sock, Endpoint remote
                                       .saved_paths = {},
                                   },
                               .cancel_flag = cancel_flag,
+                              .pause_flag = nullptr,
                               .target = {},
                               .expected_fp = std::nullopt,
                               .source_paths = {},
+                              .custom_manifest = {},
+                              .custom_sources = nullptr,
                           });
         AppendLog(LogLevel::Info, std::format("Incoming offer from '{}' ({} files, {} bytes)",
                                               sender_name, file_count, total_bytes));
@@ -510,15 +522,21 @@ void Session::HandleIncomingConnection(NativeSocket client_sock, Endpoint remote
                 final_status = TransferStatus::Declined;
             } else if (recv_res.error().code == ErrorCode::Cancelled) {
                 final_status = TransferStatus::Cancelled;
+            } else if (recv_res.error().code == ErrorCode::Paused) {
+                final_status = TransferStatus::Paused;
             } else {
                 final_status = TransferStatus::Failed;
             }
-            err_msg = recv_res.error().message;
-            AppendLog(LogLevel::Warning,
-                      std::format("Receive from '{}' ended: {}", sender_name, err_msg));
+            if (final_status == TransferStatus::Paused) {
+                AppendLog(LogLevel::Info, std::format("Paused receive from '{}'", sender_name));
+            } else {
+                err_msg = recv_res.error().message;
+                AppendLog(LogLevel::Warning,
+                          std::format("Receive from '{}' ended: {}", sender_name, err_msg));
+            }
         }
 
-        if (history_store_) {
+        if (history_store_ && final_status != TransferStatus::Paused) {
             std::string first_saved;
             if (!saved.empty()) {
                 const auto u8 = saved.front().u8string();
@@ -649,6 +667,8 @@ void Session::HandleIncomingText(SecureChannel& channel, TextOfferMessage offer,
                                       .eta_seconds = -1,
                                       .retry_attempt = 0,
                                       .can_retry = false,
+                                      .can_pause = false,
+                                      .can_resume = false,
                                       .error_message = accepted ? std::string{} : decline_reason,
                                       .is_text = true,
                                       .text_content = offer.text,
@@ -656,9 +676,12 @@ void Session::HandleIncomingText(SecureChannel& channel, TextOfferMessage offer,
                                       .saved_paths = {},
                                   },
                               .cancel_flag = nullptr,
+                              .pause_flag = nullptr,
                               .target = {},
                               .expected_fp = std::nullopt,
                               .source_paths = {},
+                              .custom_manifest = {},
+                              .custom_sources = nullptr,
                           });
         if (accepted && is_trusted && auto_accept_trusted) {
             ++auto_copy_seq_;
@@ -787,6 +810,7 @@ Result<std::uint64_t> Session::SendFiles(const Endpoint& target,
 
     const std::uint64_t transfer_id = next_id_.fetch_add(1U, std::memory_order_relaxed);
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto pause_flag = std::make_shared<std::atomic<bool>>(false);
     const std::size_t file_count = built->manifest.FileCount();
     const std::uint64_t total_bytes = built->manifest.TotalBytes();
     std::vector<std::filesystem::path> saved_paths;
@@ -814,6 +838,8 @@ Result<std::uint64_t> Session::SendFiles(const Endpoint& target,
                                       .eta_seconds = -1,
                                       .retry_attempt = 0,
                                       .can_retry = false,
+                                      .can_pause = true,
+                                      .can_resume = false,
                                       .error_message = {},
                                       .is_text = false,
                                       .text_content = {},
@@ -821,9 +847,12 @@ Result<std::uint64_t> Session::SendFiles(const Endpoint& target,
                                       .saved_paths = std::move(saved_paths),
                                   },
                               .cancel_flag = cancel_flag,
+                              .pause_flag = pause_flag,
                               .target = target,
                               .expected_fp = expected_fp,
                               .source_paths = paths,
+                              .custom_manifest = {},
+                              .custom_sources = nullptr,
                           });
         AppendLog(LogLevel::Info, std::format("Sending {} files ({} bytes) to '{}'", file_count,
                                               total_bytes, peer_name));
@@ -843,6 +872,8 @@ Result<std::uint64_t> Session::RetryTransfer(std::uint64_t transfer_id) {
     std::optional<Fingerprint> expected_fp;
     std::string peer_name;
     std::vector<std::filesystem::path> source_paths;
+    TransferManifest custom_manifest;
+    std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> custom_sources;
     {
         std::scoped_lock lock(state_mu_);
         ActiveTransferRecord* found = nullptr;
@@ -856,31 +887,41 @@ Result<std::uint64_t> Session::RetryTransfer(std::uint64_t transfer_id) {
             return MakeError(ErrorCode::NotFound, "Transfer not found");
         }
         if (found->snapshot.direction != TransferDirection::Send ||
-            found->source_paths.empty() ||
+            (found->source_paths.empty() && !found->custom_sources) ||
             found->snapshot.status == TransferStatus::Completed ||
             found->snapshot.status == TransferStatus::Transferring ||
             found->snapshot.status == TransferStatus::PendingAccept) {
             return MakeError(ErrorCode::InvalidArgument, "Transfer cannot be retried");
         }
         found->cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        found->pause_flag = std::make_shared<std::atomic<bool>>(false);
         found->snapshot.status = TransferStatus::PendingAccept;
         found->snapshot.bytes_transferred = 0;
         found->snapshot.speed_bps = 0.0;
         found->snapshot.eta_seconds = -1;
         found->snapshot.retry_attempt = 0;
         found->snapshot.can_retry = false;
+        found->snapshot.can_pause = true;
+        found->snapshot.can_resume = false;
         found->snapshot.error_message.clear();
         target = found->target;
         expected_fp = found->expected_fp;
         peer_name = found->snapshot.peer_name;
         source_paths = found->source_paths;
+        custom_manifest = found->custom_manifest;
+        custom_sources = found->custom_sources;
         AppendLog(LogLevel::Info,
                   std::format("Retrying transfer {} to '{}'", transfer_id, peer_name));
     }
     PublishSnapshot();
 
-    EnqueueSendFiles(transfer_id, target, expected_fp, std::move(peer_name),
-                     std::move(source_paths));
+    if (custom_sources) {
+        EnqueueSendCustomSources(transfer_id, target, expected_fp, std::move(peer_name),
+                                 std::move(custom_manifest), std::move(custom_sources));
+    } else {
+        EnqueueSendFiles(transfer_id, target, expected_fp, std::move(peer_name),
+                         std::move(source_paths));
+    }
     return transfer_id;
 }
 
@@ -893,6 +934,7 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
         DeviceIdentity id;
         std::string local_name;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::shared_ptr<std::atomic<bool>> pause_flag;
         {
             std::scoped_lock lock(state_mu_);
             id = identity_;
@@ -900,6 +942,7 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
             for (const auto& rec : transfers_) {
                 if (rec.snapshot.id == transfer_id) {
                     cancel_flag = rec.cancel_flag;
+                    pause_flag = rec.pause_flag;
                     break;
                 }
             }
@@ -907,6 +950,30 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
         if (!cancel_flag) {
             cancel_flag = std::make_shared<std::atomic<bool>>(false);
         }
+        if (!pause_flag) {
+            pause_flag = std::make_shared<std::atomic<bool>>(false);
+        }
+
+        auto finish_paused = [&]() {
+            {
+                std::scoped_lock lock(state_mu_);
+                for (auto& rec : transfers_) {
+                    if (rec.snapshot.id == transfer_id) {
+                        rec.snapshot.status = TransferStatus::Paused;
+                        rec.snapshot.speed_bps = 0.0;
+                        rec.snapshot.eta_seconds = -1;
+                        rec.snapshot.retry_attempt = 0;
+                        rec.snapshot.can_retry = false;
+                        rec.snapshot.can_pause = false;
+                        rec.snapshot.can_resume = true;
+                        rec.snapshot.error_message.clear();
+                        break;
+                    }
+                }
+                AppendLog(LogLevel::Info, std::format("Paused send to '{}'", peer_name));
+            }
+            PublishSnapshot();
+        };
 
         auto finish_with_error = [&](ErrorCode code, std::string msg, Fingerprint remote_fp,
                                      std::size_t file_count, std::uint64_t total_bytes) {
@@ -925,7 +992,12 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
                         rec.snapshot.eta_seconds = -1;
                         rec.snapshot.retry_attempt = 0;
                         rec.snapshot.can_retry = (st == TransferStatus::Failed);
+                        rec.snapshot.can_pause = false;
+                        rec.snapshot.can_resume = false;
                         rec.snapshot.error_message = msg;
+                        if (st != TransferStatus::Failed) {
+                            rec.source_paths.clear();
+                        }
                         break;
                     }
                 }
@@ -1038,8 +1110,8 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
                         PublishSnapshot();
                     };
 
-                    auto send_res = TransferSender::Send(*ch, built->manifest, std::move(sources),
-                                                         on_progress, *cancel_flag);
+                    auto send_res = TransferSender::Send(*ch, built->manifest, sources, on_progress,
+                                                         *cancel_flag, pause_flag.get());
                     if (send_res) {
                         {
                             std::scoped_lock lock(state_mu_);
@@ -1052,6 +1124,9 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
                                     rec.snapshot.eta_seconds = -1;
                                     rec.snapshot.retry_attempt = 0;
                                     rec.snapshot.can_retry = false;
+                                    rec.snapshot.can_pause = false;
+                                    rec.snapshot.can_resume = false;
+                                    rec.source_paths.clear();
                                     break;
                                 }
                             }
@@ -1080,6 +1155,10 @@ void Session::EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
                         return;
                     }
                     attempt_err = send_res.error();
+                    if (attempt_err->code == ErrorCode::Paused) {
+                        finish_paused();
+                        return;
+                    }
                 }
             }
 
@@ -1161,6 +1240,8 @@ Result<std::uint64_t> Session::SendText(const Endpoint& target,
                                       .eta_seconds = -1,
                                       .retry_attempt = 0,
                                       .can_retry = false,
+                                      .can_pause = false,
+                                      .can_resume = false,
                                       .error_message = {},
                                       .is_text = true,
                                       .text_content = text,
@@ -1168,9 +1249,12 @@ Result<std::uint64_t> Session::SendText(const Endpoint& target,
                                       .saved_paths = {},
                                   },
                               .cancel_flag = nullptr,
+                              .pause_flag = nullptr,
                               .target = {},
                               .expected_fp = std::nullopt,
                               .source_paths = {},
+                              .custom_manifest = {},
+                              .custom_sources = nullptr,
                           });
         AppendLog(LogLevel::Info,
                   std::format("Sending text ({} bytes) to '{}'", text_bytes, peer_name));
@@ -1290,9 +1374,12 @@ Result<std::uint64_t> Session::SendCustomSources(const Endpoint& target,
 
     const std::uint64_t transfer_id = next_id_.fetch_add(1U, std::memory_order_relaxed);
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto pause_flag = std::make_shared<std::atomic<bool>>(false);
     const std::size_t file_count = manifest.FileCount();
     const std::uint64_t total_bytes = manifest.TotalBytes();
     const auto entries_copy = manifest.entries;
+    auto sources_box =
+        std::make_shared<std::vector<std::unique_ptr<FileSource>>>(std::move(sources));
 
     {
         std::scoped_lock lock(state_mu_);
@@ -1314,6 +1401,8 @@ Result<std::uint64_t> Session::SendCustomSources(const Endpoint& target,
                                       .eta_seconds = -1,
                                       .retry_attempt = 0,
                                       .can_retry = false,
+                                      .can_pause = true,
+                                      .can_resume = false,
                                       .error_message = {},
                                       .is_text = false,
                                       .text_content = {},
@@ -1321,25 +1410,71 @@ Result<std::uint64_t> Session::SendCustomSources(const Endpoint& target,
                                       .saved_paths = {},
                                   },
                               .cancel_flag = cancel_flag,
-                              .target = {},
-                              .expected_fp = std::nullopt,
+                              .pause_flag = pause_flag,
+                              .target = target,
+                              .expected_fp = expected_fp,
                               .source_paths = {},
+                              .custom_manifest = manifest,
+                              .custom_sources = sources_box,
                           });
         AppendLog(LogLevel::Info, std::format("Sending {} files ({} bytes) to '{}'", file_count,
                                               total_bytes, peer_name));
     }
     PublishSnapshot();
 
-    auto sources_box =
-        std::make_shared<std::vector<std::unique_ptr<FileSource>>>(std::move(sources));
+    EnqueueSendCustomSources(transfer_id, target, expected_fp, std::move(peer_name),
+                             std::move(manifest), std::move(sources_box));
+    return transfer_id;
+}
 
-    (void)workers_->Enqueue([this, transfer_id, target, expected_fp, peer_name,
-                             manifest = std::move(manifest), sources_box, cancel_flag]() mutable {
+void Session::EnqueueSendCustomSources(
+    std::uint64_t transfer_id, Endpoint target, std::optional<Fingerprint> expected_fp,
+    std::string peer_name, TransferManifest manifest,
+    std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> sources_box) {
+    (void)workers_->Enqueue([this, transfer_id, target, expected_fp,
+                             peer_name = std::move(peer_name), manifest = std::move(manifest),
+                             sources_box = std::move(sources_box)]() mutable {
         DeviceIdentity id;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::shared_ptr<std::atomic<bool>> pause_flag;
         {
             std::scoped_lock lock(state_mu_);
             id = identity_;
+            for (const auto& rec : transfers_) {
+                if (rec.snapshot.id == transfer_id) {
+                    cancel_flag = rec.cancel_flag;
+                    pause_flag = rec.pause_flag;
+                    break;
+                }
+            }
         }
+        if (!cancel_flag) {
+            cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        }
+        if (!pause_flag) {
+            pause_flag = std::make_shared<std::atomic<bool>>(false);
+        }
+
+        auto finish_paused = [&]() {
+            {
+                std::scoped_lock lock(state_mu_);
+                for (auto& rec : transfers_) {
+                    if (rec.snapshot.id == transfer_id) {
+                        rec.snapshot.status = TransferStatus::Paused;
+                        rec.snapshot.speed_bps = 0.0;
+                        rec.snapshot.eta_seconds = -1;
+                        rec.snapshot.retry_attempt = 0;
+                        rec.snapshot.can_retry = false;
+                        rec.snapshot.can_pause = false;
+                        rec.snapshot.can_resume = true;
+                        rec.snapshot.error_message.clear();
+                        break;
+                    }
+                }
+                AppendLog(LogLevel::Info, std::format("Paused send to '{}'", peer_name));
+            }
+            PublishSnapshot();
+        };
 
         auto finish_with_error = [&](ErrorCode code, std::string msg, Fingerprint remote_fp) {
             TransferStatus st = TransferStatus::Failed;
@@ -1353,7 +1488,16 @@ Result<std::uint64_t> Session::SendCustomSources(const Endpoint& target,
                 for (auto& rec : transfers_) {
                     if (rec.snapshot.id == transfer_id) {
                         rec.snapshot.status = st;
+                        rec.snapshot.speed_bps = 0.0;
+                        rec.snapshot.eta_seconds = -1;
+                        rec.snapshot.retry_attempt = 0;
+                        rec.snapshot.can_retry = (st == TransferStatus::Failed);
+                        rec.snapshot.can_pause = false;
+                        rec.snapshot.can_resume = false;
                         rec.snapshot.error_message = msg;
+                        if (st != TransferStatus::Failed) {
+                            rec.custom_sources.reset();
+                        }
                         break;
                     }
                 }
@@ -1380,102 +1524,168 @@ Result<std::uint64_t> Session::SendCustomSources(const Endpoint& target,
             PublishSnapshot();
         };
 
-        auto sock = NativeSocket::CreateTcp(target.ip.IsV6());
-        if (!sock) {
-            finish_with_error(sock.error().code, sock.error().message,
-                              expected_fp.value_or(Fingerprint{}));
-            return;
-        }
-        if (auto c = sock->Connect(target); !c) {
-            finish_with_error(c.error().code, c.error().message,
-                              expected_fp.value_or(Fingerprint{}));
-            return;
-        }
-
-        auto ch = SecureChannel::Handshake(std::move(*sock), NoiseRole::Initiator, id.keypair);
-        if (!ch) {
-            finish_with_error(ch.error().code, ch.error().message,
-                              expected_fp.value_or(Fingerprint{}));
-            return;
-        }
-
-        const Fingerprint remote_fp = ch->RemoteFingerprint();
-        if (expected_fp.has_value() && *expected_fp != Fingerprint{} && remote_fp != *expected_fp) {
-            finish_with_error(ErrorCode::CryptoError,
-                              "Peer identity key does not match discovered fingerprint", remote_fp);
-            return;
-        }
-
-        auto last_pub = std::chrono::steady_clock::now();
-        auto on_progress = [&](const TransferProgress& prog) {
-            const auto now = std::chrono::steady_clock::now();
-            if ((now - last_pub) < std::chrono::milliseconds(100) &&
-                prog.bytes_transferred != prog.total_bytes) {
+        constexpr std::uint32_t kMaxAutoRetries = 3;
+        for (std::uint32_t attempt = 0; attempt <= kMaxAutoRetries; ++attempt) {
+            if (cancel_flag->load(std::memory_order_acquire) ||
+                !running_.load(std::memory_order_acquire)) {
+                finish_with_error(ErrorCode::Cancelled, "Cancelled",
+                                  expected_fp.value_or(Fingerprint{}));
                 return;
             }
-            last_pub = now;
+            if (pause_flag->load(std::memory_order_acquire)) {
+                finish_paused();
+                return;
+            }
+
+            Fingerprint remote_fp = expected_fp.value_or(Fingerprint{});
+            std::optional<Error> attempt_err;
+
+            auto sock = NativeSocket::CreateTcp(target.ip.IsV6());
+            if (!sock) {
+                attempt_err = sock.error();
+            } else if (auto c = sock->Connect(target); !c) {
+                attempt_err = c.error();
+            } else {
+                auto ch = SecureChannel::Handshake(std::move(*sock), NoiseRole::Initiator,
+                                                   id.keypair);
+                if (!ch) {
+                    attempt_err = ch.error();
+                } else {
+                    remote_fp = ch->RemoteFingerprint();
+                    if (expected_fp.has_value() && *expected_fp != Fingerprint{} &&
+                        remote_fp != *expected_fp) {
+                        finish_with_error(
+                            ErrorCode::CryptoError,
+                            "Peer identity key does not match discovered fingerprint", remote_fp);
+                        return;
+                    }
+
+                    auto last_pub = std::chrono::steady_clock::now();
+                    auto on_progress = [&](const TransferProgress& prog) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if ((now - last_pub) < std::chrono::milliseconds(100) &&
+                            prog.bytes_transferred != prog.total_bytes) {
+                            return;
+                        }
+                        last_pub = now;
+                        {
+                            std::scoped_lock lock(state_mu_);
+                            for (auto& rec : transfers_) {
+                                if (rec.snapshot.id == transfer_id) {
+                                    rec.snapshot.status = TransferStatus::Transferring;
+                                    rec.snapshot.peer_fingerprint = remote_fp;
+                                    rec.snapshot.current_file = prog.current_file_name;
+                                    rec.snapshot.current_file_index = prog.current_file_index;
+                                    rec.snapshot.bytes_transferred = prog.bytes_transferred;
+                                    rec.snapshot.speed_bps = prog.bytes_per_second;
+                                    rec.snapshot.eta_seconds = prog.eta_seconds;
+                                    rec.snapshot.retry_attempt = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        PublishSnapshot();
+                    };
+
+                    auto send_res = TransferSender::Send(*ch, manifest, *sources_box, on_progress,
+                                                         *cancel_flag, pause_flag.get());
+                    if (send_res) {
+                        {
+                            std::scoped_lock lock(state_mu_);
+                            for (auto& rec : transfers_) {
+                                if (rec.snapshot.id == transfer_id) {
+                                    rec.snapshot.status = TransferStatus::Completed;
+                                    rec.snapshot.peer_fingerprint = remote_fp;
+                                    rec.snapshot.bytes_transferred = rec.snapshot.total_bytes;
+                                    rec.snapshot.speed_bps = 0.0;
+                                    rec.snapshot.eta_seconds = -1;
+                                    rec.snapshot.retry_attempt = 0;
+                                    rec.snapshot.can_retry = false;
+                                    rec.snapshot.can_pause = false;
+                                    rec.snapshot.can_resume = false;
+                                    rec.custom_sources.reset();
+                                    break;
+                                }
+                            }
+                            AppendLog(LogLevel::Info,
+                                      std::format("Completed send to '{}' ({} files)", peer_name,
+                                                  manifest.FileCount()));
+                            if (history_store_) {
+                                history_store_->Add(HistoryEntry{
+                                    .id = transfer_id,
+                                    .direction = TransferDirection::Send,
+                                    .peer_name = peer_name,
+                                    .peer_fingerprint = remote_fp,
+                                    .file_count = manifest.FileCount(),
+                                    .total_bytes = manifest.TotalBytes(),
+                                    .status = TransferStatus::Completed,
+                                    .timestamp_unix = NowUnix(),
+                                    .summary = std::format("{} files", manifest.FileCount()),
+                                    .error_message = {},
+                                    .is_text = false,
+                                    .primary_path = {},
+                                    .text_content = {},
+                                });
+                            }
+                        }
+                        PublishSnapshot();
+                        return;
+                    }
+                    attempt_err = send_res.error();
+                    if (attempt_err->code == ErrorCode::Paused) {
+                        finish_paused();
+                        return;
+                    }
+                }
+            }
+
+            const ErrorCode code = attempt_err->code;
+            const bool retryable =
+                (code == ErrorCode::NetworkError || code == ErrorCode::Timeout) &&
+                !cancel_flag->load(std::memory_order_acquire) &&
+                !pause_flag->load(std::memory_order_acquire) &&
+                running_.load(std::memory_order_acquire) && attempt < kMaxAutoRetries;
+            if (!retryable) {
+                finish_with_error(code, attempt_err->message, remote_fp);
+                return;
+            }
+
+            const std::uint32_t next_attempt = attempt + 1;
             {
                 std::scoped_lock lock(state_mu_);
                 for (auto& rec : transfers_) {
                     if (rec.snapshot.id == transfer_id) {
                         rec.snapshot.status = TransferStatus::Transferring;
-                        rec.snapshot.peer_fingerprint = remote_fp;
-                        rec.snapshot.current_file = prog.current_file_name;
-                        rec.snapshot.current_file_index = prog.current_file_index;
-                        rec.snapshot.bytes_transferred = prog.bytes_transferred;
-                        rec.snapshot.speed_bps = prog.bytes_per_second;
-                        rec.snapshot.eta_seconds = prog.eta_seconds;
+                        rec.snapshot.retry_attempt = next_attempt;
+                        rec.snapshot.speed_bps = 0.0;
+                        rec.snapshot.eta_seconds = -1;
+                        rec.snapshot.error_message = attempt_err->message;
                         break;
                     }
                 }
+                AppendLog(LogLevel::Warning,
+                          std::format("Connection lost sending to '{}' ({}); reconnecting ({}/{})",
+                                      peer_name, attempt_err->message, next_attempt,
+                                      kMaxAutoRetries));
             }
             PublishSnapshot();
-        };
 
-        auto send_res = TransferSender::Send(*ch, manifest, std::move(*sources_box), on_progress,
-                                             *cancel_flag);
-        if (!send_res) {
-            finish_with_error(send_res.error().code, send_res.error().message, remote_fp);
-            return;
-        }
-
-        {
-            std::scoped_lock lock(state_mu_);
-            for (auto& rec : transfers_) {
-                if (rec.snapshot.id == transfer_id) {
-                    rec.snapshot.status = TransferStatus::Completed;
-                    rec.snapshot.peer_fingerprint = remote_fp;
-                    rec.snapshot.bytes_transferred = rec.snapshot.total_bytes;
-                    rec.snapshot.speed_bps = 0.0;
-                    rec.snapshot.eta_seconds = -1;
-                    break;
+            const auto delay = std::chrono::seconds(2 << attempt);
+            for (auto waited = std::chrono::milliseconds(0); waited < delay;
+                 waited += std::chrono::milliseconds(100)) {
+                if (cancel_flag->load(std::memory_order_acquire) ||
+                    !running_.load(std::memory_order_acquire)) {
+                    finish_with_error(ErrorCode::Cancelled, "Cancelled", remote_fp);
+                    return;
                 }
-            }
-            AppendLog(LogLevel::Info,
-                      std::format("Completed send to '{}' ({} files)", peer_name,
-                                  manifest.FileCount()));
-            if (history_store_) {
-                history_store_->Add(HistoryEntry{
-                    .id = transfer_id,
-                    .direction = TransferDirection::Send,
-                    .peer_name = peer_name,
-                    .peer_fingerprint = remote_fp,
-                    .file_count = manifest.FileCount(),
-                    .total_bytes = manifest.TotalBytes(),
-                    .status = TransferStatus::Completed,
-                    .timestamp_unix = NowUnix(),
-                    .summary = std::format("{} files", manifest.FileCount()),
-                    .error_message = {},
-                    .is_text = false,
-                    .primary_path = {},
-                    .text_content = {},
-                });
+                if (pause_flag->load(std::memory_order_acquire)) {
+                    finish_paused();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
-        PublishSnapshot();
     });
-
-    return transfer_id;
 }
 
 void Session::RespondTransfer(std::uint64_t request_id, ReceiveDecision decision) {
@@ -1499,24 +1709,116 @@ void Session::RespondTransfer(std::uint64_t request_id, ReceiveDecision decision
 }
 
 void Session::CancelTransfer(std::uint64_t transfer_id) {
+    bool paused_cancelled = false;
     {
         std::scoped_lock lock(state_mu_);
         for (auto& rec : transfers_) {
-            if (rec.snapshot.id == transfer_id && rec.cancel_flag) {
-                rec.cancel_flag->store(true, std::memory_order_release);
+            if (rec.snapshot.id == transfer_id) {
+                if (rec.snapshot.status == TransferStatus::Paused) {
+                    rec.snapshot.status = TransferStatus::Cancelled;
+                    rec.snapshot.can_pause = false;
+                    rec.snapshot.can_resume = false;
+                    rec.snapshot.can_retry = false;
+                    rec.snapshot.error_message = "Cancelled";
+                    rec.source_paths.clear();
+                    rec.custom_sources.reset();
+                    paused_cancelled = true;
+                } else if (rec.cancel_flag) {
+                    rec.cancel_flag->store(true, std::memory_order_release);
+                }
                 break;
             }
         }
     }
+    if (paused_cancelled) {
+        PublishSnapshot();
+    }
     RespondTransfer(transfer_id, ReceiveDecision::Decline("Cancelled"));
 }
 
-Result<std::uint64_t> Session::RequestPair(const Endpoint& target, std::string peer_name) {
+Result<void> Session::PauseTransfer(std::uint64_t transfer_id) {
+    std::scoped_lock lock(state_mu_);
+    for (auto& rec : transfers_) {
+        if (rec.snapshot.id == transfer_id) {
+            if (rec.snapshot.direction != TransferDirection::Send ||
+                (rec.snapshot.status != TransferStatus::Transferring &&
+                 rec.snapshot.status != TransferStatus::PendingAccept) ||
+                !rec.pause_flag) {
+                return MakeError(ErrorCode::InvalidArgument, "Transfer cannot be paused");
+            }
+            rec.pause_flag->store(true, std::memory_order_release);
+            return {};
+        }
+    }
+    return MakeError(ErrorCode::NotFound, "Transfer not found");
+}
+
+Result<void> Session::ResumeTransfer(std::uint64_t transfer_id) {
+    if (!running_.load(std::memory_order_acquire) || !workers_) {
+        return MakeError(ErrorCode::InvalidArgument, "Session is not running");
+    }
+
+    Endpoint target{};
+    std::optional<Fingerprint> expected_fp;
+    std::string peer_name;
+    std::vector<std::filesystem::path> source_paths;
+    TransferManifest custom_manifest;
+    std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> custom_sources;
+    {
+        std::scoped_lock lock(state_mu_);
+        ActiveTransferRecord* found = nullptr;
+        for (auto& rec : transfers_) {
+            if (rec.snapshot.id == transfer_id) {
+                found = &rec;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            return MakeError(ErrorCode::NotFound, "Transfer not found");
+        }
+        if (found->snapshot.direction != TransferDirection::Send ||
+            found->snapshot.status != TransferStatus::Paused ||
+            (found->source_paths.empty() && !found->custom_sources)) {
+            return MakeError(ErrorCode::InvalidArgument, "Transfer cannot be resumed");
+        }
+        found->cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        found->pause_flag = std::make_shared<std::atomic<bool>>(false);
+        found->snapshot.status = TransferStatus::PendingAccept;
+        found->snapshot.speed_bps = 0.0;
+        found->snapshot.eta_seconds = -1;
+        found->snapshot.retry_attempt = 0;
+        found->snapshot.can_retry = false;
+        found->snapshot.can_pause = true;
+        found->snapshot.can_resume = false;
+        found->snapshot.error_message.clear();
+        target = found->target;
+        expected_fp = found->expected_fp;
+        peer_name = found->snapshot.peer_name;
+        source_paths = found->source_paths;
+        custom_manifest = found->custom_manifest;
+        custom_sources = found->custom_sources;
+        AppendLog(LogLevel::Info,
+                  std::format("Resuming transfer {} to '{}'", transfer_id, peer_name));
+    }
+    PublishSnapshot();
+
+    if (custom_sources) {
+        EnqueueSendCustomSources(transfer_id, target, expected_fp, std::move(peer_name),
+                                 std::move(custom_manifest), std::move(custom_sources));
+    } else {
+        EnqueueSendFiles(transfer_id, target, expected_fp, std::move(peer_name),
+                         std::move(source_paths));
+    }
+    return {};
+}
+
+Result<std::uint64_t> Session::RequestPair(const Endpoint& target, std::string peer_name,
+                                           std::optional<Fingerprint> expected_fp) {
     if (!running_.load(std::memory_order_acquire) || !workers_) {
         return MakeError(ErrorCode::InvalidArgument, "Session is not running");
     }
     const std::uint64_t req_id = next_id_.fetch_add(1U, std::memory_order_relaxed);
-    (void)workers_->Enqueue([this, req_id, target, peer_name]() {
+    (void)workers_->Enqueue([this, req_id, target, peer_name, expected_fp]() {
         DeviceIdentity id;
         std::string local_name;
         {
@@ -1547,12 +1849,21 @@ Result<std::uint64_t> Session::RequestPair(const Endpoint& target, std::string p
             return;
         }
 
+        const Fingerprint remote_fp = ch->RemoteFingerprint();
+        if (expected_fp.has_value() && *expected_fp != Fingerprint{} && remote_fp != *expected_fp) {
+            {
+                std::scoped_lock lock(state_mu_);
+                AppendLog(LogLevel::Warning,
+                          "Pair aborted: peer identity key does not match QR fingerprint");
+            }
+            PublishSnapshot();
+            return;
+        }
+
         auto prop_enc = EncodeMessage(PairProposalMessage{.device_name = local_name});
         if (!prop_enc || !ch->Send(*prop_enc).has_value()) {
             return;
         }
-
-        const Fingerprint remote_fp = ch->RemoteFingerprint();
         const std::string code = FormatPairingCode(ch->HandshakeHash());
         auto slot = std::make_shared<PendingPairSlot>();
         {
@@ -1663,7 +1974,8 @@ void Session::SetDiscoverable(bool enabled) {
 }
 
 Result<void> Session::AddPeerByIp(std::string_view ip, std::uint16_t port,
-                                  std::string display_name) {
+                                  std::string display_name,
+                                  std::optional<Fingerprint> expected_fp) {
     auto parsed = IpAddress::Parse(ip);
     if (!parsed) {
         return std::unexpected(parsed.error());
@@ -1675,7 +1987,7 @@ Result<void> Session::AddPeerByIp(std::string_view ip, std::uint16_t port,
         std::scoped_lock lock(state_mu_);
         if (peer_registry_) {
             peer_registry_->AddManualPeer(Endpoint{*parsed, port}, std::move(display_name),
-                                          std::chrono::steady_clock::now());
+                                          std::chrono::steady_clock::now(), expected_fp);
         }
     }
     discovery_.SendQueryTo(Endpoint{*parsed, settings_.discovery_port});

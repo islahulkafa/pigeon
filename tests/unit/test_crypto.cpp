@@ -2,6 +2,7 @@
 
 #include "crypto/chacha20_poly1305.hpp"
 #include "crypto/hmac_hkdf.hpp"
+#include "crypto/noise_xx.hpp"
 #include "crypto/random.hpp"
 #include "crypto/sha256.hpp"
 #include "crypto/x25519.hpp"
@@ -297,6 +298,40 @@ TEST(CryptoRandomTest, FillRandomProducesEntropy) {
     ASSERT_TRUE(pigeon::FillRandom(b).has_value());
     EXPECT_NE(a, b);
     EXPECT_FALSE(pigeon::IsAllZeroKey(a));
+}
+
+TEST(CryptoAeadTest, MultiSizeRoundTripAndSimdBoundaries) {
+    const auto key =
+        ArrayFromHex<32>("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    const pigeon::AeadNonce nonce{0x07, 0x00, 0x00, 0x00, 0x40, 0x41,
+                                  0x42, 0x43, 0x44, 0x45, 0x46, 0x47};
+    const std::array<std::uint8_t, 4> ad{0xAA, 0xBB, 0xCC, 0xDD};
+    const std::array<std::size_t, 14> sizes{0U,   1U,   63U,   64U,   65U,    255U,   256U,
+                                            257U, 511U, 512U,  513U,  1024U,  4096U,  61440U};
+    for (const std::size_t sz : sizes) {
+        std::vector<std::uint8_t> pt(sz);
+        for (std::size_t i = 0; i < sz; ++i) {
+            pt[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+        }
+        const auto ct = pigeon::AeadEncrypt(key, nonce, ad, pt);
+        ASSERT_EQ(ct.size(), sz + pigeon::kAeadTagSize);
+        const auto dec = pigeon::AeadDecrypt(key, nonce, ad, ct);
+        ASSERT_TRUE(dec.has_value()) << "Failed at size " << sz;
+        EXPECT_EQ(*dec, pt);
+    }
+
+    pigeon::NoiseCipherState tx;
+    pigeon::NoiseCipherState rx;
+    tx.InitializeKey(key);
+    rx.InitializeKey(key);
+    std::vector<std::uint8_t> batch;
+    const std::vector<std::uint8_t> p1(600, 0x42);
+    auto len1 = tx.EncryptWithAdAppend({}, p1, batch, 2U);
+    ASSERT_TRUE(len1.has_value());
+    ASSERT_EQ(batch.size(), 2U + *len1);
+    auto out1 = rx.DecryptWithAd({}, std::span<const std::uint8_t>(batch.data() + 2U, *len1));
+    ASSERT_TRUE(out1.has_value());
+    EXPECT_EQ(*out1, p1);
 }
 
 } // namespace

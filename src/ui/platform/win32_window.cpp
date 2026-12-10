@@ -3,6 +3,7 @@
 #include "ui/layout/ipc_codec.hpp"
 #include "ui/platform/com_ptr.hpp"
 #include "ui/platform/windows_integration.hpp"
+#include "ui/platform/windows_toast.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -17,6 +18,7 @@ namespace {
 
 constexpr UINT kWmAppWake = WM_APP + 1;
 constexpr UINT kWmTrayCallback = WM_APP + 2;
+constexpr UINT kWmToastAction = WM_APP + 3;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT_PTR kHoverTimerId = 1;
 constexpr UINT_PTR kCursorTimerId = 2;
@@ -74,6 +76,11 @@ constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 }
 
 [[nodiscard]] HICON CreatePigeonHicon(int size) noexcept {
+    if (HICON res_icon = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+        res_icon != nullptr) {
+        return res_icon;
+    }
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
     bi.bV5Width = size;
@@ -97,6 +104,8 @@ constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 
     auto* pixels = static_cast<std::uint32_t*>(bits);
     const float fsz = static_cast<float>(size);
+    constexpr int kSub = 8;
+    constexpr int kSamples = kSub * kSub;
 
     for (int py = 0; py < size; ++py) {
         for (int px = 0; px < size; ++px) {
@@ -104,26 +113,26 @@ constexpr DWORD kDwmUseImmersiveDarkMode = 20;
             std::uint32_t sum_r = 0;
             std::uint32_t sum_g = 0;
             std::uint32_t sum_b = 0;
-            for (int sy = 0; sy < 4; ++sy) {
-                for (int sx = 0; sx < 4; ++sx) {
+            for (int sy = 0; sy < kSub; ++sy) {
+                for (int sx = 0; sx < kSub; ++sx) {
                     const float x =
-                        static_cast<float>(px) + (static_cast<float>(sx) + 0.5F) * 0.25F;
+                        static_cast<float>(px) + (static_cast<float>(sx) + 0.5F) / static_cast<float>(kSub);
                     const float y =
-                        static_cast<float>(py) + (static_cast<float>(sy) + 0.5F) * 0.25F;
+                        static_cast<float>(py) + (static_cast<float>(sy) + 0.5F) / static_cast<float>(kSub);
                     const float gx = (x / fsz) * 24.0F;
                     const float gy = (y / fsz) * 24.0F;
 
-                    if (PointInTri(gx, gy, 1.0F, 21.5F, 11.2F, 2.0F, 14.8F, 11.5F)) {
+                    if (PointInTri(gx, gy, 0.5F, 22.0F, 11.2F, 1.5F, 15.0F, 11.5F)) {
                         sum_a += 255U;
                         sum_r += 0x1BU;
                         sum_g += 0x5EU;
                         sum_b += 0x8AU;
-                    } else if (PointInTri(gx, gy, 23.0F, 3.5F, 14.8F, 11.5F, 12.2F, 20.8F)) {
+                    } else if (PointInTri(gx, gy, 23.5F, 3.0F, 14.6F, 11.5F, 12.0F, 21.2F)) {
                         sum_a += 255U;
                         sum_r += 0x32U;
                         sum_g += 0x8CU;
                         sum_b += 0xC1U;
-                    } else if (PointInTri(gx, gy, 12.2F, 20.8F, 8.0F, 16.8F, 14.8F, 11.5F)) {
+                    } else if (PointInTri(gx, gy, 12.0F, 21.2F, 7.8F, 16.8F, 15.0F, 11.5F)) {
                         sum_a += 255U;
                         sum_r += 0x2AU;
                         sum_g += 0x72U;
@@ -131,8 +140,11 @@ constexpr DWORD kDwmUseImmersiveDarkMode = 20;
                     }
                 }
             }
-            pixels[py * size + px] = ((sum_a / 16U) << 24U) | ((sum_r / 16U) << 16U) |
-                                     ((sum_g / 16U) << 8U) | (sum_b / 16U);
+            const std::uint32_t a = sum_a / kSamples;
+            const std::uint32_t r = sum_r / kSamples;
+            const std::uint32_t g = sum_g / kSamples;
+            const std::uint32_t b = sum_b / kSamples;
+            pixels[py * size + px] = (a << 24U) | (r << 16U) | (g << 8U) | b;
         }
     }
 
@@ -147,6 +159,71 @@ constexpr DWORD kDwmUseImmersiveDarkMode = 20;
         DeleteObject(mask_bmp);
     }
     return icon;
+}
+
+void RegisterNotificationIdentity() noexcept {
+    std::wstring icon_uri;
+    wchar_t local_app[MAX_PATH]{};
+    const DWORD app_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (app_len > 0U && app_len < MAX_PATH) {
+        std::wstring dir = std::wstring(local_app, app_len) + L"\\Pigeon";
+        (void)CreateDirectoryW(dir.c_str(), nullptr);
+        std::wstring png_path = dir + L"\\pigeon_icon.png";
+        HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(2), RT_RCDATA);
+        if (res != nullptr) {
+            HGLOBAL loaded = LoadResource(nullptr, res);
+            const DWORD sz = SizeofResource(nullptr, res);
+            const void* ptr = loaded != nullptr ? LockResource(loaded) : nullptr;
+            if (ptr != nullptr && sz > 0U) {
+                HANDLE hf = CreateFileW(png_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    if (WriteFile(hf, ptr, sz, &written, nullptr) && written == sz) {
+                        icon_uri = std::move(png_path);
+                    }
+                    CloseHandle(hf);
+                }
+            }
+        }
+    }
+    if (icon_uri.empty()) {
+        wchar_t exe_path[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+        if (len > 0U && len < MAX_PATH) {
+            icon_uri.assign(exe_path, len);
+        }
+    }
+    if (icon_uri.empty()) {
+        return;
+    }
+
+    HKEY aumid_key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\AppUserModelId\\Pigeon.Desktop",
+                        0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &aumid_key,
+                        nullptr) == ERROR_SUCCESS) {
+        const wchar_t display_name[] = L"Pigeon";
+        (void)RegSetValueExW(aumid_key, L"DisplayName", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(display_name), sizeof(display_name));
+        (void)RegSetValueExW(aumid_key, L"IconUri", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(icon_uri.c_str()),
+                             static_cast<DWORD>((icon_uri.size() + 1U) * sizeof(wchar_t)));
+        RegCloseKey(aumid_key);
+    }
+
+    HKEY notif_key = nullptr;
+    if (RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\Pigeon.Desktop",
+            0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &notif_key, nullptr) ==
+        ERROR_SUCCESS) {
+        const DWORD enabled = 1;
+        (void)RegSetValueExW(notif_key, L"Enabled", 0, REG_DWORD,
+                             reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
+        (void)RegSetValueExW(notif_key, L"ShowInActionCenter", 0, REG_DWORD,
+                             reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
+        RegCloseKey(notif_key);
+    }
 }
 
 [[nodiscard]] std::vector<std::filesystem::path> ExtractDropPaths(HDROP hdrop) {
@@ -312,6 +389,9 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
         if (SUCCEEDED(OleInitialize(nullptr))) {
             com_initialized_ = true;
         }
+        RegisterNotificationIdentity();
+        EnsureStartMenuShortcut(kPigeonAumid);
+        (void)SetCurrentProcessExplicitAppUserModelID(kPigeonAumid);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
@@ -323,8 +403,8 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     const UINT init_dpi = GetDpiForSystem();
-    const int lg_sz = std::max(128, static_cast<int>(GetSystemMetricsForDpi(SM_CXICON, init_dpi)));
-    const int sm_sz = std::max(32, static_cast<int>(GetSystemMetricsForDpi(SM_CXSMICON, init_dpi)));
+    const int lg_sz = std::max(64, static_cast<int>(GetSystemMetricsForDpi(SM_CXICON, init_dpi)));
+    const int sm_sz = std::max(16, static_cast<int>(GetSystemMetricsForDpi(SM_CXSMICON, init_dpi)));
     static HICON app_icon_lg = CreatePigeonHicon(lg_sz);
     static HICON app_icon_sm = CreatePigeonHicon(sm_sz);
     wc.hIcon = app_icon_lg != nullptr ? app_icon_lg : LoadIconW(nullptr, IDI_APPLICATION);
@@ -385,6 +465,8 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
             DragAcceptFiles(hwnd_, TRUE);
         }
         AddTrayIcon();
+        toast_manager_ = std::make_unique<WindowsToastManager>(hwnd_, kWmToastAction,
+                                                               std::wstring(kPigeonAumid));
     }
     SetDarkTitleBar(true);
 
@@ -398,6 +480,7 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
 }
 
 void Win32Window::Destroy() noexcept {
+    toast_manager_.reset();
     SetPreventSleep(false);
     RemoveTrayIcon();
     if (drop_target_ != nullptr) {
@@ -578,16 +661,35 @@ void Win32Window::ShowAndRestore() noexcept {
     }
 }
 
+void Win32Window::ShowToast(const ToastSpec& spec) noexcept {
+    if (toast_manager_ && toast_manager_->Show(spec)) {
+        return;
+    }
+    ShowTrayBalloon(Utf8ToWide(spec.title), Utf8ToWide(spec.body));
+}
+
+void Win32Window::DismissToast(std::string_view tag) noexcept {
+    if (toast_manager_) {
+        toast_manager_->Dismiss(tag);
+    }
+}
+
 void Win32Window::ShowTrayBalloon(const std::wstring& title, const std::wstring& message) noexcept {
     if (!tray_added_ || hwnd_ == nullptr) {
         return;
     }
+    const UINT tray_dpi = GetDpiForWindow(hwnd_);
+    const int tray_sz =
+        std::max(16, static_cast<int>(GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi)));
+    static HICON tray_icon = CreatePigeonHicon(tray_sz);
+
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = kTrayIconId;
-    nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.uFlags = NIF_INFO | NIF_ICON;
+    nid.hIcon = tray_icon != nullptr ? tray_icon : LoadIconW(nullptr, IDI_APPLICATION);
+    nid.dwInfoFlags = NIIF_NONE;
     wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szInfo, message.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -791,6 +893,16 @@ LRESULT Win32Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         }
         return 0;
     }
+    case kWmToastAction: {
+        if (toast_manager_) {
+            for (auto& act : toast_manager_->DrainPendingActions()) {
+                if (callbacks_.on_toast_action) {
+                    callbacks_.on_toast_action(std::move(act));
+                }
+            }
+        }
+        return 0;
+    }
     case WM_TIMER: {
         if (wparam == kHoverTimerId) {
             KillTimer(hwnd, kHoverTimerId);
@@ -910,12 +1022,13 @@ LRESULT Win32Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         return TRUE;
     }
     case kWmTrayCallback: {
-        if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+        const UINT tray_ev = LOWORD(lparam);
+        if (tray_ev == WM_LBUTTONUP || tray_ev == WM_LBUTTONDBLCLK || tray_ev == NIN_SELECT) {
             ShowAndRestore();
             if (callbacks_.on_tray_activate) {
                 callbacks_.on_tray_activate();
             }
-        } else if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+        } else if (tray_ev == WM_RBUTTONUP || tray_ev == WM_CONTEXTMENU) {
             ShowTrayContextMenu();
         }
         return 0;
@@ -1026,12 +1139,14 @@ void Win32Window::AddTrayIcon() noexcept {
     nid.uCallbackMessage = kWmTrayCallback;
     const UINT tray_dpi = GetDpiForWindow(hwnd_);
     const int tray_sz =
-        std::max(48, static_cast<int>(GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi)));
+        std::max(16, static_cast<int>(GetSystemMetricsForDpi(SM_CXSMICON, tray_dpi)));
     static HICON tray_icon = CreatePigeonHicon(tray_sz);
     nid.hIcon = tray_icon != nullptr ? tray_icon : LoadIconW(nullptr, IDI_APPLICATION);
     wcsncpy_s(nid.szTip, L"Pigeon", _TRUNCATE);
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         tray_added_ = true;
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        (void)Shell_NotifyIconW(NIM_SETVERSION, &nid);
     }
 }
 

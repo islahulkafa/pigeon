@@ -97,4 +97,19 @@ class PigeonFormatTest {
         assertEquals("Discoverable", formatTileSubtitle(true, 0, null))
         assertEquals("2 transferring", formatTileSubtitle(false, 2, "172.25.246.129"))
     }
+
+    @Test
+    fun connectUriRoundTripsAndValidates() {
+        val fp = "0123456789abcdef".repeat(4)
+        val uri = formatConnectUri("172.25.246.151", 47821, fp, "My Desktop & PC")
+        val parsed = parseConnectUri(uri)
+        assertEquals("172.25.246.151", parsed?.ip)
+        assertEquals(47821, parsed?.port)
+        assertEquals(fp, parsed?.fingerprintHex)
+        assertEquals("My Desktop & PC", parsed?.deviceName)
+
+        assertNull(parseConnectUri("https://192.168.1.1:47821"))
+        assertNull(parseConnectUri("pigeon://192.168.1.1:0"))
+        assertNull(parseConnectUri("pigeon://192.168.1.1:47821?fp=bad"))
+    }
 }

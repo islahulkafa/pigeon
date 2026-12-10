@@ -31,8 +31,13 @@ public:
               std::chrono::milliseconds timeout = std::chrono::milliseconds(10000));
 
     [[nodiscard]] Result<void> Send(std::span<const std::uint8_t> plaintext);
+    [[nodiscard]] Result<void> SendBuffered(std::span<const std::uint8_t> plaintext);
+    [[nodiscard]] Result<void> Flush();
     [[nodiscard]] Result<void> ReceiveInto(std::vector<std::uint8_t>& plaintext_out);
     [[nodiscard]] Result<std::vector<std::uint8_t>> Receive();
+
+    [[nodiscard]] Result<void>
+    SetTransferTimeouts(std::chrono::milliseconds timeout = std::chrono::milliseconds(60000));
 
     void Close() noexcept { socket_.Close(); }
     [[nodiscard]] bool IsOpen() const noexcept { return socket_.IsValid(); }
@@ -59,10 +64,15 @@ private:
                                                  std::span<const std::uint8_t> frame);
     [[nodiscard]] static Result<std::vector<std::uint8_t>> ReadFrame(NativeSocket& sock);
 
+    [[nodiscard]] Result<void> ReadBufferedExact(std::span<std::uint8_t> out);
+
     NativeSocket socket_;
     NoiseSessionState state_{};
-    std::vector<std::uint8_t> tx_frame_buf_;
+    std::vector<std::uint8_t> tx_batch_buf_;
     std::vector<std::uint8_t> rx_frame_buf_;
+    std::vector<std::uint8_t> rx_stream_buf_;
+    std::size_t rx_stream_pos_{0};
+    std::size_t rx_stream_end_{0};
 };
 
 } // namespace pigeon

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "core/result.hpp"
@@ -16,8 +17,9 @@ class TransferSender {
 public:
     [[nodiscard]] static Result<void>
     Send(SecureChannel& channel, const TransferManifest& manifest,
-         std::vector<std::unique_ptr<FileSource>> sources, ProgressCallback on_progress,
-         const std::atomic<bool>& cancel_flag);
+         std::span<const std::unique_ptr<FileSource>> sources, ProgressCallback on_progress,
+         const std::atomic<bool>& cancel_flag,
+         const std::atomic<bool>* pause_flag = nullptr);
 };
 
 } // namespace pigeon

@@ -42,6 +42,18 @@ Result<void> NoiseCipherState::EncryptWithAdInto(std::span<const std::uint8_t> a
     return {};
 }
 
+Result<std::size_t> NoiseCipherState::EncryptWithAdAppend(std::span<const std::uint8_t> ad,
+                                                          std::span<const std::uint8_t> plaintext,
+                                                          std::vector<std::uint8_t>& out,
+                                                          std::size_t header_bytes) {
+    const std::size_t start = out.size();
+    if (auto res = EncryptWithAdInto(ad, plaintext, out, start + header_bytes); !res) {
+        out.resize(start);
+        return std::unexpected(res.error());
+    }
+    return out.size() - (start + header_bytes);
+}
+
 Result<void> NoiseCipherState::DecryptWithAdInto(std::span<const std::uint8_t> ad,
                                                  std::span<const std::uint8_t> ciphertext,
                                                  std::vector<std::uint8_t>& out) {

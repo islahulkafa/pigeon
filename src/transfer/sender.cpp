@@ -3,9 +3,13 @@
 #include "crypto/sha256.hpp"
 #include "platform/poller.hpp"
 #include "protocol/message_codec.hpp"
+#include "transfer/block_pipeline.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <optional>
+#include <thread>
 #include <unordered_map>
 
 namespace pigeon {
@@ -68,12 +72,124 @@ namespace {
     return MakeError(ErrorCode::Timeout, "Timed out waiting for peer response");
 }
 
+constexpr std::size_t kIoBlockBytes = 1024U * 1024U;
+constexpr std::uint64_t kPipelineThresholdBytes = 2ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] bool IsPaused(const std::atomic<bool>* pause_flag) noexcept {
+    return pause_flag != nullptr && pause_flag->load(std::memory_order_acquire);
+}
+
+[[nodiscard]] Result<void> AbortTransfer(SecureChannel& channel, bool paused) {
+    (void)channel.Flush();
+    if (paused) {
+        (void)SendEncodedMessage(channel,
+                                 CancelMessage{.reason = std::string(kTransferPausedReason)});
+        return MakeError(ErrorCode::Paused, "Transfer paused by sender");
+    }
+    (void)SendEncodedMessage(channel, CancelMessage{.reason = "Cancelled by sender"});
+    return MakeError(ErrorCode::Cancelled, "Transfer cancelled by sender");
+}
+
+[[nodiscard]] Result<std::optional<std::pair<std::uint64_t, Sha256>>>
+VerifyResumePrefix(FileSource& src, std::uint64_t file_size,
+                   const std::unordered_map<std::uint32_t, ResumeHint>& hints_by_file,
+                   std::uint32_t file_idx, std::vector<std::byte>& verify_buf) {
+    auto it = hints_by_file.find(file_idx);
+    if (it == hints_by_file.end() || it->second.offset == 0U || it->second.offset >= file_size) {
+        return std::nullopt;
+    }
+    const ResumeHint& hint = it->second;
+    Sha256 prefix_hasher;
+    std::uint64_t hashed = 0;
+    while (hashed < hint.offset) {
+        const std::uint64_t rem = hint.offset - hashed;
+        const std::size_t take =
+            rem < verify_buf.size() ? static_cast<std::size_t>(rem) : verify_buf.size();
+        auto got = src.Read(hashed, std::span<std::byte>(verify_buf.data(), take));
+        if (!got || *got == 0U) {
+            return std::nullopt;
+        }
+        prefix_hasher.Update(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(verify_buf.data()), *got));
+        hashed += *got;
+    }
+    if (hashed != hint.offset) {
+        return std::nullopt;
+    }
+    Sha256 check_copy = prefix_hasher;
+    if (!ConstantTimeEqual(check_copy.Finalize(), hint.prefix_sha256)) {
+        return std::nullopt;
+    }
+    return std::make_pair(hint.offset, prefix_hasher);
+}
+
+[[nodiscard]] Result<void>
+SendBlockChunks(SecureChannel& channel, std::uint32_t file_idx, std::string_view rel_path,
+                std::size_t total_files, std::uint64_t total_bytes, const std::uint8_t* data,
+                std::size_t len, std::vector<std::uint8_t>& chunk_frame,
+                std::uint64_t& bytes_sent, SpeedEstimator& speed_est,
+                const ProgressCallback& on_progress, const std::atomic<bool>& cancel_flag,
+                const std::atomic<bool>* pause_flag) {
+    chunk_frame[0] = static_cast<std::uint8_t>(MessageType::FileData);
+    chunk_frame[1] = static_cast<std::uint8_t>((file_idx >> 24U) & 0xFFU);
+    chunk_frame[2] = static_cast<std::uint8_t>((file_idx >> 16U) & 0xFFU);
+    chunk_frame[3] = static_cast<std::uint8_t>((file_idx >> 8U) & 0xFFU);
+    chunk_frame[4] = static_cast<std::uint8_t>(file_idx & 0xFFU);
+
+    std::size_t buf_pos = 0;
+    while (buf_pos < len) {
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return AbortTransfer(channel, false);
+        }
+        if (IsPaused(pause_flag)) {
+            return AbortTransfer(channel, true);
+        }
+        const std::size_t chunk_len = std::min(kMaxFileChunkBytes, len - buf_pos);
+        std::memcpy(chunk_frame.data() + 5U, data + buf_pos, chunk_len);
+        if (auto res = channel.SendBuffered(
+                std::span<const std::uint8_t>(chunk_frame.data(), 5U + chunk_len));
+            !res) {
+            return std::unexpected(res.error());
+        }
+
+        buf_pos += chunk_len;
+        bytes_sent += chunk_len;
+        speed_est.AddBytes(chunk_len);
+
+        if (on_progress) {
+            const std::uint64_t remaining =
+                total_bytes > bytes_sent ? (total_bytes - bytes_sent) : 0U;
+            on_progress(TransferProgress{
+                .current_file_index = file_idx,
+                .total_files = total_files,
+                .current_file_name = std::string(rel_path),
+                .bytes_transferred = bytes_sent,
+                .total_bytes = total_bytes,
+                .bytes_per_second = speed_est.BytesPerSecond(),
+                .eta_seconds = speed_est.EtaSeconds(remaining),
+            });
+        }
+    }
+    return {};
+}
+
+struct SendWorkItem {
+    enum class Kind : std::uint8_t { Resume, Data, FileEnd };
+    Kind kind{Kind::Data};
+    std::uint32_t file_idx{0};
+    std::string_view rel_path;
+    std::uint64_t resume_offset{0};
+    std::vector<std::uint8_t> data;
+    Sha256Digest sha256{};
+};
+
 } // namespace
 
 Result<void> TransferSender::Send(SecureChannel& channel, const TransferManifest& manifest,
-                                  std::vector<std::unique_ptr<FileSource>> sources,
+                                  std::span<const std::unique_ptr<FileSource>> sources,
                                   ProgressCallback on_progress,
-                                  const std::atomic<bool>& cancel_flag) {
+                                  const std::atomic<bool>& cancel_flag,
+                                  const std::atomic<bool>* pause_flag) {
     if (manifest.entries.empty()) {
         return MakeError(ErrorCode::InvalidArgument, "Cannot send empty manifest");
     }
@@ -94,6 +210,9 @@ Result<void> TransferSender::Send(SecureChannel& channel, const TransferManifest
     if (!*ready) {
         (void)SendEncodedMessage(channel, CancelMessage{.reason = "Cancelled by sender"});
         return MakeError(ErrorCode::Cancelled, "Transfer cancelled while awaiting acceptance");
+    }
+    if (IsPaused(pause_flag)) {
+        return AbortTransfer(channel, true);
     }
 
     auto reply_frame = channel.Receive();
@@ -116,6 +235,8 @@ Result<void> TransferSender::Send(SecureChannel& channel, const TransferManifest
         return MakeError(ErrorCode::ProtocolError, "Expected Accept or Decline after Offer");
     }
 
+    (void)channel.SetTransferTimeouts(std::chrono::seconds(60));
+
     std::unordered_map<std::uint32_t, ResumeHint> hints_by_file;
     for (const auto& h : accept->resume_hints) {
         hints_by_file.emplace(h.file_index, h);
@@ -125,129 +246,238 @@ Result<void> TransferSender::Send(SecureChannel& channel, const TransferManifest
     const std::size_t total_files = sources.size();
     std::uint64_t bytes_sent = 0;
     SpeedEstimator speed_est;
-
     std::vector<std::uint8_t> chunk_frame(5U + kMaxFileChunkBytes);
-    std::size_t file_idx = 0;
 
-    for (const auto& entry : manifest.entries) {
-        if (entry.is_dir) {
-            continue;
+    if (total_bytes >= kPipelineThresholdBytes) {
+        constexpr std::size_t kPipelineSlots = 4U;
+        BoundedQueue<std::vector<std::uint8_t>> free_q(kPipelineSlots);
+        BoundedQueue<SendWorkItem> work_q(kPipelineSlots);
+        for (std::size_t i = 0; i < kPipelineSlots; ++i) {
+            std::vector<std::uint8_t> buf;
+            buf.reserve(kIoBlockBytes);
+            (void)free_q.Push(std::move(buf));
         }
-        auto& src = *sources[file_idx];
-        const std::uint64_t file_size = entry.size;
-        std::uint64_t offset = 0;
-        Sha256 hasher;
 
-        // Verify optional receiver resume checkpoint prefix before resuming
-        if (auto it = hints_by_file.find(static_cast<std::uint32_t>(file_idx));
-            it != hints_by_file.end() && it->second.offset > 0U && it->second.offset < file_size) {
-            const ResumeHint& hint = it->second;
-            Sha256 prefix_hasher;
-            std::uint64_t hashed = 0;
-            bool read_ok = true;
-            std::vector<std::byte> verify_buf(kMaxFileChunkBytes);
-            while (hashed < hint.offset) {
-                const std::uint64_t rem = hint.offset - hashed;
-                const std::size_t take =
-                    rem < kMaxFileChunkBytes ? static_cast<std::size_t>(rem) : kMaxFileChunkBytes;
-                auto got = src.Read(hashed, std::span<std::byte>(verify_buf.data(), take));
-                if (!got || *got == 0U) {
-                    read_ok = false;
-                    break;
+        std::optional<Error> producer_err;
+        std::jthread producer([&]() {
+            std::vector<std::byte> verify_buf(kIoBlockBytes);
+            std::size_t file_idx = 0;
+            for (const auto& entry : manifest.entries) {
+                if (entry.is_dir) {
+                    continue;
                 }
-                prefix_hasher.Update(std::span<const std::uint8_t>(
-                    reinterpret_cast<const std::uint8_t*>(verify_buf.data()), *got));
-                hashed += *got;
-            }
-            if (read_ok && hashed == hint.offset) {
-                Sha256 check_copy = prefix_hasher;
-                if (ConstantTimeEqual(check_copy.Finalize(), hint.prefix_sha256)) {
-                    if (auto r = SendEncodedMessage(
-                            channel, FileResumeMessage{.file_index = static_cast<std::uint32_t>(file_idx),
-                                                       .start_offset = hint.offset});
-                        !r) {
-                        return std::unexpected(r.error());
+                auto& src = *sources[file_idx];
+                const auto fidx_u32 = static_cast<std::uint32_t>(file_idx);
+                std::uint64_t offset = 0;
+                Sha256 hasher;
+
+                if (auto resumed = VerifyResumePrefix(src, entry.size, hints_by_file, fidx_u32,
+                                                      verify_buf);
+                    resumed.has_value() && resumed->has_value()) {
+                    offset = (*resumed)->first;
+                    hasher = (*resumed)->second;
+                    if (!work_q.Push(SendWorkItem{
+                            .kind = SendWorkItem::Kind::Resume,
+                            .file_idx = fidx_u32,
+                            .rel_path = entry.relative_path,
+                            .resume_offset = offset,
+                            .data = {},
+                            .sha256 = {},
+                        })) {
+                        return;
                     }
-                    hasher = prefix_hasher;
-                    offset = hint.offset;
-                    bytes_sent += hint.offset;
                 }
-            }
-        }
 
-        std::vector<std::uint8_t> read_buf(1024U * 1024U);
-        while (offset < file_size) {
+                while (offset < entry.size) {
+                    if (cancel_flag.load(std::memory_order_acquire) || IsPaused(pause_flag)) {
+                        work_q.Close();
+                        return;
+                    }
+                    std::vector<std::uint8_t> buf;
+                    if (!free_q.Pop(buf)) {
+                        return;
+                    }
+                    const std::uint64_t rem = entry.size - offset;
+                    const std::size_t to_read =
+                        rem < kIoBlockBytes ? static_cast<std::size_t>(rem) : kIoBlockBytes;
+                    buf.resize(to_read);
+                    auto got = src.Read(
+                        offset, std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data()),
+                                                     to_read));
+                    if (!got) {
+                        producer_err = got.error();
+                        work_q.Close();
+                        return;
+                    }
+                    if (*got == 0U) {
+                        producer_err =
+                            Error(ErrorCode::IoError, "Unexpected EOF reading source file");
+                        work_q.Close();
+                        return;
+                    }
+                    buf.resize(*got);
+                    hasher.Update(buf);
+                    offset += *got;
+                    if (!work_q.Push(SendWorkItem{
+                            .kind = SendWorkItem::Kind::Data,
+                            .file_idx = fidx_u32,
+                            .rel_path = entry.relative_path,
+                            .data = std::move(buf),
+                        })) {
+                        return;
+                    }
+                }
+
+                if (!work_q.Push(SendWorkItem{
+                        .kind = SendWorkItem::Kind::FileEnd,
+                        .file_idx = fidx_u32,
+                        .rel_path = entry.relative_path,
+                        .resume_offset = 0,
+                        .data = {},
+                        .sha256 = hasher.Finalize(),
+                    })) {
+                    return;
+                }
+                ++file_idx;
+            }
+            work_q.Close();
+        });
+
+        auto abort_pipeline = [&]() {
+            free_q.Abort();
+            work_q.Abort();
+            if (producer.joinable()) {
+                producer.join();
+            }
+        };
+
+        SendWorkItem item;
+        while (work_q.Pop(item)) {
             if (cancel_flag.load(std::memory_order_acquire)) {
-                (void)SendEncodedMessage(channel, CancelMessage{.reason = "Cancelled by sender"});
-                return MakeError(ErrorCode::Cancelled, "Transfer cancelled by sender");
+                abort_pipeline();
+                return AbortTransfer(channel, false);
             }
-            const std::uint64_t rem = file_size - offset;
-            const std::size_t to_read =
-                rem < read_buf.size() ? static_cast<std::size_t>(rem) : read_buf.size();
-            auto got = src.Read(offset, std::span<std::byte>(
-                                            reinterpret_cast<std::byte*>(read_buf.data()), to_read));
-            if (!got) {
-                (void)SendEncodedMessage(channel, CancelMessage{.reason = "Source read error"});
-                return std::unexpected(got.error());
+            if (IsPaused(pause_flag)) {
+                abort_pipeline();
+                return AbortTransfer(channel, true);
             }
-            if (*got == 0U) {
-                (void)SendEncodedMessage(channel, CancelMessage{.reason = "Unexpected source EOF"});
-                return MakeError(ErrorCode::IoError, "Unexpected EOF reading source file");
-            }
-
-            hasher.Update(std::span<const std::uint8_t>(read_buf.data(), *got));
-
-            const auto fidx_u32 = static_cast<std::uint32_t>(file_idx);
-            chunk_frame[0] = static_cast<std::uint8_t>(MessageType::FileData);
-            chunk_frame[1] = static_cast<std::uint8_t>((fidx_u32 >> 24U) & 0xFFU);
-            chunk_frame[2] = static_cast<std::uint8_t>((fidx_u32 >> 16U) & 0xFFU);
-            chunk_frame[3] = static_cast<std::uint8_t>((fidx_u32 >> 8U) & 0xFFU);
-            chunk_frame[4] = static_cast<std::uint8_t>(fidx_u32 & 0xFFU);
-
-            std::size_t buf_pos = 0;
-            while (buf_pos < *got) {
-                if (cancel_flag.load(std::memory_order_acquire)) {
-                    (void)SendEncodedMessage(channel,
-                                             CancelMessage{.reason = "Cancelled by sender"});
-                    return MakeError(ErrorCode::Cancelled, "Transfer cancelled by sender");
+            if (item.kind == SendWorkItem::Kind::Resume) {
+                if (auto r = SendEncodedMessage(
+                        channel, FileResumeMessage{.file_index = item.file_idx,
+                                                   .start_offset = item.resume_offset});
+                    !r) {
+                    abort_pipeline();
+                    return std::unexpected(r.error());
                 }
-                const std::size_t chunk_len = std::min(kMaxFileChunkBytes, *got - buf_pos);
-                std::memcpy(chunk_frame.data() + 5U, read_buf.data() + buf_pos, chunk_len);
-                if (auto res = channel.Send(
-                        std::span<const std::uint8_t>(chunk_frame.data(), 5U + chunk_len));
+                bytes_sent += item.resume_offset;
+            } else if (item.kind == SendWorkItem::Kind::Data) {
+                auto send_res = SendBlockChunks(
+                    channel, item.file_idx, item.rel_path, total_files, total_bytes,
+                    item.data.data(), item.data.size(), chunk_frame, bytes_sent, speed_est,
+                    on_progress, cancel_flag, pause_flag);
+                if (!send_res) {
+                    abort_pipeline();
+                    return std::unexpected(send_res.error());
+                }
+                item.data.clear();
+                (void)free_q.Push(std::move(item.data));
+            } else {
+                if (auto res = SendEncodedMessage(
+                        channel, FileEndMessage{.file_index = item.file_idx,
+                                                .sha256 = item.sha256});
                     !res) {
+                    abort_pipeline();
                     return std::unexpected(res.error());
                 }
-
-                buf_pos += chunk_len;
-                offset += chunk_len;
-                bytes_sent += chunk_len;
-                speed_est.AddBytes(chunk_len);
-
-                if (on_progress) {
-                    const std::uint64_t remaining =
-                        total_bytes > bytes_sent ? (total_bytes - bytes_sent) : 0U;
-                    on_progress(TransferProgress{
-                        .current_file_index = file_idx,
-                        .total_files = total_files,
-                        .current_file_name = entry.relative_path,
-                        .bytes_transferred = bytes_sent,
-                        .total_bytes = total_bytes,
-                        .bytes_per_second = speed_est.BytesPerSecond(),
-                        .eta_seconds = speed_est.EtaSeconds(remaining),
-                    });
-                }
             }
         }
 
-        const auto digest = hasher.Finalize();
-        if (auto res = SendEncodedMessage(
-                channel, FileEndMessage{.file_index = static_cast<std::uint32_t>(file_idx),
-                                        .sha256 = digest});
-            !res) {
-            return std::unexpected(res.error());
+        if (producer.joinable()) {
+            producer.join();
         }
-        ++file_idx;
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return AbortTransfer(channel, false);
+        }
+        if (IsPaused(pause_flag)) {
+            return AbortTransfer(channel, true);
+        }
+        if (producer_err.has_value()) {
+            (void)channel.Flush();
+            (void)SendEncodedMessage(channel, CancelMessage{.reason = "Source read error"});
+            return std::unexpected(*producer_err);
+        }
+    } else {
+        std::vector<std::byte> verify_buf(kIoBlockBytes);
+        std::vector<std::uint8_t> read_buf(kIoBlockBytes);
+        std::size_t file_idx = 0;
+
+        for (const auto& entry : manifest.entries) {
+            if (entry.is_dir) {
+                continue;
+            }
+            auto& src = *sources[file_idx];
+            const auto fidx_u32 = static_cast<std::uint32_t>(file_idx);
+            std::uint64_t offset = 0;
+            Sha256 hasher;
+
+            if (auto resumed =
+                    VerifyResumePrefix(src, entry.size, hints_by_file, fidx_u32, verify_buf);
+                resumed.has_value() && resumed->has_value()) {
+                if (auto r = SendEncodedMessage(
+                        channel, FileResumeMessage{.file_index = fidx_u32,
+                                                   .start_offset = (*resumed)->first});
+                    !r) {
+                    return std::unexpected(r.error());
+                }
+                hasher = (*resumed)->second;
+                offset = (*resumed)->first;
+                bytes_sent += (*resumed)->first;
+            }
+
+            while (offset < entry.size) {
+                if (cancel_flag.load(std::memory_order_acquire)) {
+                    return AbortTransfer(channel, false);
+                }
+                if (IsPaused(pause_flag)) {
+                    return AbortTransfer(channel, true);
+                }
+                const std::uint64_t rem = entry.size - offset;
+                const std::size_t to_read =
+                    rem < read_buf.size() ? static_cast<std::size_t>(rem) : read_buf.size();
+                auto got = src.Read(offset, std::span<std::byte>(
+                                                reinterpret_cast<std::byte*>(read_buf.data()),
+                                                to_read));
+                if (!got) {
+                    (void)channel.Flush();
+                    (void)SendEncodedMessage(channel, CancelMessage{.reason = "Source read error"});
+                    return std::unexpected(got.error());
+                }
+                if (*got == 0U) {
+                    (void)channel.Flush();
+                    (void)SendEncodedMessage(channel,
+                                             CancelMessage{.reason = "Unexpected source EOF"});
+                    return MakeError(ErrorCode::IoError, "Unexpected EOF reading source file");
+                }
+
+                hasher.Update(std::span<const std::uint8_t>(read_buf.data(), *got));
+                if (auto send_res = SendBlockChunks(
+                        channel, fidx_u32, entry.relative_path, total_files, total_bytes,
+                        read_buf.data(), *got, chunk_frame, bytes_sent, speed_est, on_progress,
+                        cancel_flag, pause_flag);
+                    !send_res) {
+                    return std::unexpected(send_res.error());
+                }
+                offset += *got;
+            }
+
+            const auto digest = hasher.Finalize();
+            if (auto res = SendEncodedMessage(
+                    channel, FileEndMessage{.file_index = fidx_u32, .sha256 = digest});
+                !res) {
+                return std::unexpected(res.error());
+            }
+            ++file_idx;
+        }
     }
 
     if (auto res = SendEncodedMessage(channel, DoneMessage{}); !res) {

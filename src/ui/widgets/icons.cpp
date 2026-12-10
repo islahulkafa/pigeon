@@ -271,6 +271,35 @@ void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color, float
         canvas->drawPath(pb.detach(), stroke);
         break;
     }
+    case IconId::QrCode: {
+        canvas->drawRect(SkRect::MakeXYWH(3.5F, 3.5F, 6.5F, 6.5F), stroke);
+        canvas->drawRect(SkRect::MakeXYWH(14.0F, 3.5F, 6.5F, 6.5F), stroke);
+        canvas->drawRect(SkRect::MakeXYWH(3.5F, 14.0F, 6.5F, 6.5F), stroke);
+        SkPathBuilder pb;
+        pb.moveTo(14.0F, 14.0F);
+        pb.lineTo(17.5F, 14.0F);
+        pb.moveTo(14.0F, 17.5F);
+        pb.lineTo(14.0F, 20.5F);
+        pb.moveTo(17.5F, 17.5F);
+        pb.lineTo(20.5F, 17.5F);
+        pb.lineTo(20.5F, 20.5F);
+        canvas->drawPath(pb.detach(), stroke);
+        break;
+    }
+    case IconId::Pause: {
+        canvas->drawLine(8.5F, 5.5F, 8.5F, 18.5F, stroke);
+        canvas->drawLine(15.5F, 5.5F, 15.5F, 18.5F, stroke);
+        break;
+    }
+    case IconId::Play: {
+        SkPathBuilder pb;
+        pb.moveTo(7.5F, 5.0F);
+        pb.lineTo(18.5F, 12.0F);
+        pb.lineTo(7.5F, 19.0F);
+        pb.close();
+        canvas->drawPath(pb.detach(), stroke);
+        break;
+    }
     }
 
     canvas->restore();

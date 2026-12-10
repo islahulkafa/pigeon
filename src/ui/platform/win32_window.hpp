@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ui/layout/toast_codec.hpp"
 #include "ui/layout/widget_state.hpp"
+#include "ui/platform/windows_toast.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -57,6 +60,7 @@ struct Win32Callbacks {
         on_drop_files;
     std::function<void(bool active, std::string hint, float phys_x, float phys_y)> on_drag_state;
     std::function<void(std::vector<std::string>)> on_ipc_args;
+    std::function<void(std::string arguments)> on_toast_action;
     std::function<void()> on_tray_activate;
     std::function<void(std::uint32_t command_id)> on_tray_command;
     std::function<bool()> on_close_requested;
@@ -99,6 +103,8 @@ public:
     void RestorePlacementState(const WindowPlacementState& state) noexcept;
     void MinimizeToTray() noexcept;
     void ShowAndRestore() noexcept;
+    void ShowToast(const ToastSpec& spec) noexcept;
+    void DismissToast(std::string_view tag) noexcept;
     void ShowTrayBalloon(const std::wstring& title, const std::wstring& message) noexcept;
     void SetTrayDiscoverableChecked(bool checked) noexcept { tray_discoverable_ = checked; }
     void SetTaskbarProgress(TaskbarProgressMode mode, std::uint64_t completed,
@@ -152,6 +158,7 @@ private:
     UINT taskbar_btn_created_msg_{0};
     ITaskbarList3* taskbar_list_{nullptr};
     IDropTarget* drop_target_{nullptr};
+    std::unique_ptr<WindowsToastManager> toast_manager_;
 };
 
 } // namespace pigeon

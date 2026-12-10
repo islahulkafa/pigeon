@@ -188,6 +188,29 @@ Result<void> NativeSocket::SetBufferSizes(int send_bytes, int recv_bytes) {
     return {};
 }
 
+Result<void> NativeSocket::SetKeepAlive(bool enabled) {
+    int val = enabled ? 1 : 0;
+    if (::setsockopt(ToFd(handle_), SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val)) < 0) {
+        return MakeError(ErrorCode::NetworkError,
+                         std::format("SO_KEEPALIVE failed (errno {})", errno));
+    }
+    if (enabled) {
+#ifdef TCP_KEEPIDLE
+        int idle = 15;
+        (void)::setsockopt(ToFd(handle_), IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+        int intvl = 5;
+        (void)::setsockopt(ToFd(handle_), IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+        int cnt = 3;
+        (void)::setsockopt(ToFd(handle_), IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+    }
+    return {};
+}
+
 Result<void> NativeSocket::JoinMulticastV4(const IpAddress& group, const IpAddress& iface) {
     if (!group.IsV4() || !iface.IsV4()) {
         return MakeError(ErrorCode::InvalidArgument, "Multicast group and interface must be IPv4");

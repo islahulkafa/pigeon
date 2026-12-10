@@ -45,6 +45,8 @@ fun ActivityScreen(
     transfers: List<TransferItem>,
     history: List<HistoryItem>,
     onCancelTransfer: (Long) -> Unit,
+    onPauseTransfer: (Long) -> Unit = {},
+    onResumeTransfer: (Long) -> Unit = {},
     onRetryTransfer: (Long) -> Unit = {},
     onClearHistory: () -> Unit,
     onOpenUri: (String) -> Unit,
@@ -106,6 +108,8 @@ fun ActivityScreen(
                 ActiveTransferCard(
                     tx = tx,
                     onCancel = { onCancelTransfer(tx.id) },
+                    onPause = { onPauseTransfer(tx.id) },
+                    onResume = { onResumeTransfer(tx.id) },
                     onRetry = { onRetryTransfer(tx.id) },
                 )
             }
@@ -150,6 +154,8 @@ fun ActivityScreen(
 private fun ActiveTransferCard(
     tx: TransferItem,
     onCancel: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onRetry: () -> Unit,
 ) {
     val palette = PigeonPalette.current
@@ -238,7 +244,48 @@ private fun ActiveTransferCard(
                 overflow = TextOverflow.Ellipsis,
             )
             if (tx.status == 0 || tx.status == 1) {
-                Spacer(Modifier.width(8.dp))
+                if (tx.canPause) {
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onPause,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "Pause",
+                            color = palette.statusWarning,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(4.dp))
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "Cancel",
+                        color = palette.statusError,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            } else if (tx.status == 6) {
+                if (tx.canResume) {
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onResume,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "Resume",
+                            color = palette.accent,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(4.dp))
                 TextButton(
                     onClick = onCancel,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -359,7 +406,7 @@ private fun HistoryRow(
 private fun statusColor(status: Int) = when (status) {
     1 -> PigeonPalette.current.accent
     2 -> PigeonPalette.current.statusActive
-    3 -> PigeonPalette.current.statusWarning
+    3, 6 -> PigeonPalette.current.statusWarning
     4 -> PigeonPalette.current.textMuted
     else -> if (status == 0) PigeonPalette.current.textSecondary else PigeonPalette.current.statusError
 }
@@ -377,5 +424,6 @@ fun transferStatusText(status: Int): String = when (status) {
     2 -> "Completed"
     3 -> "Declined"
     4 -> "Cancelled"
+    6 -> "Paused"
     else -> "Failed"
 }

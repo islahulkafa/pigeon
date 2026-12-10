@@ -6,6 +6,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 
 namespace pigeon {
 
@@ -180,6 +181,25 @@ Result<void> NativeSocket::SetBufferSizes(int send_bytes, int recv_bytes) {
                    reinterpret_cast<const char*>(&recv_bytes), sizeof(recv_bytes)) == SOCKET_ERROR) {
         return MakeError(ErrorCode::NetworkError,
                          std::format("SO_RCVBUF failed (WSA {})", WSAGetLastError()));
+    }
+    return {};
+}
+
+Result<void> NativeSocket::SetKeepAlive(bool enabled) {
+    BOOL val = enabled ? TRUE : FALSE;
+    if (setsockopt(static_cast<SOCKET>(handle_), SOL_SOCKET, SO_KEEPALIVE,
+                   reinterpret_cast<const char*>(&val), sizeof(val)) == SOCKET_ERROR) {
+        return MakeError(ErrorCode::NetworkError,
+                         std::format("SO_KEEPALIVE failed (WSA {})", WSAGetLastError()));
+    }
+    if (enabled) {
+        tcp_keepalive ka{};
+        ka.onoff = 1;
+        ka.keepalivetime = 15000;
+        ka.keepaliveinterval = 5000;
+        DWORD bytes_ret = 0;
+        (void)WSAIoctl(static_cast<SOCKET>(handle_), SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0,
+                       &bytes_ret, nullptr, nullptr);
     }
     return {};
 }

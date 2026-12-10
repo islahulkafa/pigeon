@@ -14,6 +14,7 @@ namespace pigeon {
 
 inline constexpr std::size_t kMaxFileChunkBytes = 60U * 1024U;
 inline constexpr std::size_t kMaxTextMessageBytes = 60U * 1024U;
+inline constexpr std::string_view kTransferPausedReason = "Paused by sender";
 
 enum class MessageType : std::uint8_t {
     Offer = 0x01,

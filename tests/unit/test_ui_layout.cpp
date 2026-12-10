@@ -3,6 +3,7 @@
 #include "ui/layout/ipc_codec.hpp"
 #include "ui/layout/table_model.hpp"
 #include "ui/layout/theme.hpp"
+#include "ui/layout/toast_codec.hpp"
 #include "ui/layout/ui_state.hpp"
 #include "ui/layout/widget_state.hpp"
 #include "ui/layout/yoga_node.hpp"
@@ -75,6 +76,38 @@ TEST(UiLayoutTest, UiStateAndIpcRoundTrip) {
     ASSERT_EQ(parsed.send_paths.size(), 2U);
     EXPECT_EQ(parsed.send_paths[0], "C:\\a.txt");
     EXPECT_EQ(parsed.send_paths[1], "D:\\docs");
+}
+
+TEST(UiLayoutTest, ToastXmlEscapingAndActionParsing) {
+    pigeon::ToastSpec spec{
+        .tag = "req_42",
+        .title = "Alice & Bob <Phone>",
+        .body = "Send \"photo.png\" & 'notes.txt'",
+        .launch_args = "show_request:42",
+        .silent = true,
+        .buttons =
+            {
+                pigeon::ToastButton{"Accept", "accept_tx:42"},
+                pigeon::ToastButton{"Decline", "decline_tx:42"},
+            },
+    };
+    const std::string xml = pigeon::BuildToastXml(spec);
+    EXPECT_EQ(xml.find("<image"), std::string::npos);
+    EXPECT_NE(xml.find("Alice &amp; Bob &lt;Phone&gt;"), std::string::npos);
+    EXPECT_NE(xml.find("&quot;photo.png&quot; &amp; &apos;notes.txt&apos;"), std::string::npos);
+    EXPECT_NE(xml.find("<action content=\"Accept\" arguments=\"accept_tx:42\""),
+              std::string::npos);
+    EXPECT_NE(xml.find("<audio silent=\"true\"/>"), std::string::npos);
+
+    const auto ok = pigeon::ParseToastArguments("accept_tx:42");
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_EQ(ok->verb, "accept_tx");
+    EXPECT_EQ(ok->id, 42ULL);
+
+    EXPECT_FALSE(pigeon::ParseToastArguments("").has_value());
+    EXPECT_FALSE(pigeon::ParseToastArguments(":42").has_value());
+    EXPECT_FALSE(pigeon::ParseToastArguments("accept_tx:").has_value());
+    EXPECT_FALSE(pigeon::ParseToastArguments("accept_tx:abc").has_value());
 }
 
 } // namespace

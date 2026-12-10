@@ -55,6 +55,7 @@ import app.pigeon.ui.sheets.AddByIpSheet
 import app.pigeon.ui.sheets.IncomingTextSheet
 import app.pigeon.ui.sheets.IncomingTransferSheet
 import app.pigeon.ui.sheets.PairingVerificationSheet
+import app.pigeon.ui.sheets.QrConnectSheet
 import app.pigeon.ui.sheets.SendToPeerSheet
 import app.pigeon.ui.theme.PigeonPalette
 import app.pigeon.ui.theme.PigeonTheme
@@ -125,6 +126,7 @@ private fun PigeonRootScreen(
     var targetPeerForPicker by remember { mutableStateOf<PeerItem?>(null) }
     var sendSheetPeer by remember { mutableStateOf<PeerItem?>(null) }
     var showAddByIp by remember { mutableStateOf(false) }
+    var showQrSheet by remember { mutableStateOf(false) }
     var lastAutoCopySeq by remember { mutableLongStateOf(0L) }
     var localEndpoints by remember { mutableStateOf(NetworkAddressProvider.activeIpv4Endpoints()) }
 
@@ -239,6 +241,20 @@ private fun PigeonRootScreen(
                     )
                     if (selectedTab == 0) {
                         IconButton(
+                            onClick = {
+                                localEndpoints = NetworkAddressProvider.activeIpv4Endpoints()
+                                showQrSheet = true
+                            },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                imageVector = PigeonIcons.QrCode,
+                                contentDescription = "QR Connect",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
                             onClick = { showAddByIp = true },
                             modifier = Modifier.size(40.dp),
                         ) {
@@ -318,6 +334,8 @@ private fun PigeonRootScreen(
                 transfers = snap.transfers,
                 history = snap.history,
                 onCancelTransfer = { id -> PigeonBridge.cancelTransfer(id) },
+                onPauseTransfer = { id -> PigeonBridge.pauseTransfer(id) },
+                onResumeTransfer = { id -> PigeonBridge.resumeTransfer(id) },
                 onRetryTransfer = { id -> PigeonBridge.retryTransfer(context, id) },
                 onClearHistory = { PigeonBridge.clearHistory() },
                 onOpenUri = ::openContentUri,
@@ -408,6 +426,29 @@ private fun PigeonRootScreen(
         AddByIpSheet(
             onAdd = { ip, port, name -> PigeonBridge.addPeerByIp(ip, port, name) },
             onDismiss = { showAddByIp = false },
+        )
+    }
+
+    if (showQrSheet) {
+        QrConnectSheet(
+            snap = snap,
+            localEndpoints = localEndpoints,
+            onScannedUri = { uri ->
+                val res = PigeonBridge.connectAndPairFromUri(uri)
+                showQrSheet = false
+                res.onSuccess { peerName ->
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Pair request sent to $peerName")
+                    }
+                }.onFailure { err ->
+                    scope.launch {
+                        snackbarHostState.showSnackbar(err.message ?: "Failed to connect")
+                    }
+                }
+            },
+            onPasteFromClipboard = ::readClipboardText,
+            onCopyLink = { uri -> copyToClipboard("Pigeon Connect Link", uri, "Connect link copied") },
+            onDismiss = { showQrSheet = false },
         )
     }
 }

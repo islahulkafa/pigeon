@@ -34,16 +34,27 @@ public:
         }
     }
 
-    [[nodiscard]] double BytesPerSecond() const noexcept { return ema_bps_; }
+    [[nodiscard]] double BytesPerSecond() const noexcept {
+        if (ema_bps_ > 0.0) {
+            return ema_bps_;
+        }
+        if (window_bytes_ == 0U) {
+            return 0.0;
+        }
+        const double dt =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - last_sample_).count();
+        return dt >= 0.001 ? static_cast<double>(window_bytes_) / dt : 0.0;
+    }
 
     [[nodiscard]] std::int64_t EtaSeconds(std::uint64_t remaining_bytes) const noexcept {
         if (remaining_bytes == 0U) {
             return 0;
         }
-        if (ema_bps_ < 1.0) {
+        const double bps = BytesPerSecond();
+        if (bps < 1.0) {
             return -1;
         }
-        return static_cast<std::int64_t>(static_cast<double>(remaining_bytes) / ema_bps_);
+        return static_cast<std::int64_t>(static_cast<double>(remaining_bytes) / bps);
     }
 
 private:

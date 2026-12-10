@@ -31,6 +31,10 @@ enum MenuCmd {
     kCmdCopyText,
     kCmdOpenUrl,
     kCmdRetryTransfer,
+    kCmdPauseTransfer,
+    kCmdResumeTransfer,
+    kCmdCancelTransfer,
+    kCmdShowQr,
 };
 
 } // namespace
@@ -212,6 +216,23 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                 } else if (tx.can_retry && tx.status == TransferStatus::Failed) {
                     context_menu_items_.push_back(
                         ContextMenuItem::Action("Retry Transfer", kCmdRetryTransfer, IconId::Refresh));
+                } else {
+                    if (tx.can_pause) {
+                        context_menu_items_.push_back(
+                            ContextMenuItem::Action("Pause Transfer", kCmdPauseTransfer,
+                                                    IconId::Pause));
+                    } else if (tx.can_resume) {
+                        context_menu_items_.push_back(
+                            ContextMenuItem::Action("Resume Transfer", kCmdResumeTransfer,
+                                                    IconId::Play));
+                    }
+                    if (tx.status == TransferStatus::Transferring ||
+                        tx.status == TransferStatus::PendingAccept ||
+                        tx.status == TransferStatus::Paused) {
+                        context_menu_items_.push_back(
+                            ContextMenuItem::Action("Cancel Transfer", kCmdCancelTransfer,
+                                                    IconId::Close, true));
+                    }
                 }
             } else if (active_section_ == SidebarSection::Trusted) {
                 context_menu_items_.push_back(
@@ -277,15 +298,29 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                 OpenAddDeviceWindow();
                 break;
             case 4:
-                session_.TriggerDiscoveryRefresh();
+                OpenQrCodeWindow();
                 break;
             case 5:
-                TriggerPairSelected();
+                session_.TriggerDiscoveryRefresh();
                 break;
             case 6:
-                TriggerCancelSelected();
+                TriggerPairSelected();
                 break;
             case 7:
+                if (snapshot_ && active_section_ == SidebarSection::Transfers &&
+                    selected_row_.has_value() && *selected_row_ < snapshot_->transfers.size()) {
+                    const auto& tx = snapshot_->transfers[*selected_row_];
+                    if (tx.can_pause) {
+                        (void)session_.PauseTransfer(tx.id);
+                    } else if (tx.can_resume) {
+                        (void)session_.ResumeTransfer(tx.id);
+                    }
+                }
+                break;
+            case 8:
+                TriggerCancelSelected();
+                break;
+            case 9:
                 OpenSettingsWindow();
                 break;
             default:
@@ -482,6 +517,7 @@ void PigeonApp::OpenMenuDropdown(std::size_t menu_idx) {
     } else if (menu_idx == 2U) {
         context_menu_items_ = {
             ContextMenuItem::Action("Add Device by IP...", kCmdAddByIp, IconId::Plus),
+            ContextMenuItem::Action("My QR Code...", kCmdShowQr, IconId::QrCode),
             ContextMenuItem::Action("Refresh Nearby", kCmdRefresh, IconId::Refresh),
             ContextMenuItem::Action("Pair Selected", kCmdPair, IconId::Shield),
             ContextMenuItem::Separator(),
@@ -526,8 +562,26 @@ void PigeonApp::ExecuteMenuCommand(int cmd_id) {
             (void)session_.RetryTransfer(snapshot_->transfers[*selected_row_].id);
         }
         break;
+    case kCmdPauseTransfer:
+        if (snapshot_ && active_section_ == SidebarSection::Transfers &&
+            selected_row_.has_value() && *selected_row_ < snapshot_->transfers.size()) {
+            (void)session_.PauseTransfer(snapshot_->transfers[*selected_row_].id);
+        }
+        break;
+    case kCmdResumeTransfer:
+        if (snapshot_ && active_section_ == SidebarSection::Transfers &&
+            selected_row_.has_value() && *selected_row_ < snapshot_->transfers.size()) {
+            (void)session_.ResumeTransfer(snapshot_->transfers[*selected_row_].id);
+        }
+        break;
+    case kCmdCancelTransfer:
+        TriggerCancelSelected();
+        break;
     case kCmdAddByIp:
         OpenAddDeviceWindow();
+        break;
+    case kCmdShowQr:
+        OpenQrCodeWindow();
         break;
     case kCmdRefresh:
         session_.TriggerDiscoveryRefresh();

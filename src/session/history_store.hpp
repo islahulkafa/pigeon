@@ -18,7 +18,8 @@ enum class TransferStatus : std::uint8_t {
     Completed = 2,
     Declined = 3,
     Cancelled = 4,
-    Failed = 5
+    Failed = 5,
+    Paused = 6
 };
 
 struct HistoryEntry {

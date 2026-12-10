@@ -10,6 +10,7 @@ set(UNIT_TEST_SOURCES
     unit/test_peer_registry.cpp
     unit/test_trust_store.cpp
     unit/test_pairing_code.cpp
+    unit/test_qr_connect.cpp
     unit/test_ui_layout.cpp
 )
 

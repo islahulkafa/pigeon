@@ -57,10 +57,19 @@ bool PeerRegistry::OnDiscoveryPacket(const DiscoveryPacket& pkt, const IpAddress
 }
 
 void PeerRegistry::AddManualPeer(const Endpoint& tcp_endpoint, std::string display_name,
-                                 std::chrono::steady_clock::time_point now) {
+                                 std::chrono::steady_clock::time_point now,
+                                 std::optional<Fingerprint> pinned_fp) {
+    if (pinned_fp.has_value() && *pinned_fp == self_fingerprint_) {
+        return;
+    }
     for (auto& existing : peers_) {
-        if (existing.tcp_endpoint == tcp_endpoint) {
+        const bool fp_match = pinned_fp.has_value() && existing.fingerprint == *pinned_fp;
+        if (existing.tcp_endpoint == tcp_endpoint || fp_match) {
+            existing.tcp_endpoint = tcp_endpoint;
             existing.manual = true;
+            if (pinned_fp.has_value()) {
+                existing.fingerprint = *pinned_fp;
+            }
             if (!display_name.empty()) {
                 existing.device_name = SanitizeDeviceName(display_name);
             }
@@ -69,7 +78,7 @@ void PeerRegistry::AddManualPeer(const Endpoint& tcp_endpoint, std::string displ
         }
     }
     peers_.push_back(PeerInfo{
-        .fingerprint = {},
+        .fingerprint = pinned_fp.value_or(Fingerprint{}),
         .device_name =
             display_name.empty() ? tcp_endpoint.ToString() : SanitizeDeviceName(display_name),
         .platform = DevicePlatform::Unknown,

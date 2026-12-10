@@ -181,10 +181,18 @@ void PigeonApp::OpenPairDialog(const PendingRequestSnapshot& req) {
 }
 
 void PigeonApp::OpenAddDeviceWindow() {
-    add_device_dialog_.Open([this](std::string_view ip, std::uint16_t port, std::string name) {
-        auto res = session_.AddPeerByIp(ip, port, std::move(name));
+    add_device_dialog_.Open([this](std::string_view ip, std::uint16_t port, std::string name,
+                                   std::optional<Fingerprint> expected_fp) {
+        auto res = session_.AddPeerByIp(ip, port, name, expected_fp);
         if (!res) {
             return res.error().message;
+        }
+        if (expected_fp.has_value()) {
+            if (auto parsed_ip = IpAddress::Parse(ip); parsed_ip.has_value()) {
+                (void)session_.RequestPair(Endpoint{*parsed_ip, port},
+                                           name.empty() ? std::string(ip) : std::move(name),
+                                           expected_fp);
+            }
         }
         return std::string{};
     });
@@ -228,6 +236,12 @@ void PigeonApp::OpenAddDeviceWindow() {
         }
     };
     cb.on_key = [this](std::uint32_t vk, bool down, bool ctrl, bool shift, bool) {
+        if (ctrl && down && vk == 'V') {
+            add_device_dialog_.InsertText(
+                Win32Window::GetClipboardText(add_device_host_.window.Hwnd()));
+            add_device_host_.window.RequestRedraw();
+            return;
+        }
         add_device_dialog_.OnKey(vk, down, ctrl, shift);
         if (add_device_dialog_.ShouldClose()) {
             CloseSecondaryHost(add_device_host_);
@@ -245,6 +259,70 @@ void PigeonApp::OpenAddDeviceWindow() {
     };
 
     EnsureSecondaryHost(add_device_host_, L"Add Device by IP", 380, 250, std::move(cb), false);
+}
+
+void PigeonApp::OpenQrCodeWindow() {
+    const auto ifaces = EnumerateNetworkInterfaces();
+    const std::uint16_t port = snapshot_ ? snapshot_->tcp_port : settings_.listen_port;
+    const auto id = session_.Identity();
+    const std::string name = snapshot_ ? snapshot_->device_name : settings_.device_name;
+    qr_dialog_.Open(ifaces, port, id.fingerprint, name, [this](std::string_view uri) {
+        Win32Window::SetClipboardText(qr_host_.window.Hwnd(), uri);
+    });
+
+    Win32Callbacks cb{};
+    cb.on_resize = [this](int w, int h, bool min) {
+        if (!min && w > 0 && h > 0) {
+            qr_host_.backend.Resize(w, h);
+            qr_host_.window.RequestRedraw();
+        }
+    };
+    cb.on_paint = [this]() {
+        if (!qr_host_.active || !qr_host_.backend.IsReady()) {
+            return;
+        }
+        SkCanvas* c = qr_host_.backend.BeginFrame();
+        if (c == nullptr) {
+            return;
+        }
+        const float dpi = std::max(1.0F, qr_host_.window.DpiScale());
+        c->save();
+        c->scale(dpi, dpi);
+        qr_dialog_.Render(c, static_cast<float>(qr_host_.backend.Width()) / dpi,
+                          static_cast<float>(qr_host_.backend.Height()) / dpi, font_body_,
+                          font_small_, font_header_, palette_);
+        c->restore();
+        qr_host_.backend.EndFrame();
+    };
+    cb.on_mouse_move = [this](float x, float y) {
+        const float dpi = std::max(1.0F, qr_host_.window.DpiScale());
+        qr_dialog_.OnMouseMove(x / dpi, y / dpi);
+        qr_host_.window.RequestRedraw();
+    };
+    cb.on_mouse_button = [this](MouseButton, bool down, float x, float y, bool, bool) {
+        const float dpi = std::max(1.0F, qr_host_.window.DpiScale());
+        qr_dialog_.OnMouseButton(down, x / dpi, y / dpi);
+        if (qr_dialog_.ShouldClose()) {
+            CloseSecondaryHost(qr_host_);
+        } else {
+            qr_host_.window.RequestRedraw();
+        }
+    };
+    cb.on_key = [this](std::uint32_t vk, bool down, bool, bool, bool) {
+        if (qr_dialog_.OnKey(vk, down)) {
+            if (qr_dialog_.ShouldClose()) {
+                CloseSecondaryHost(qr_host_);
+            } else {
+                qr_host_.window.RequestRedraw();
+            }
+        }
+    };
+    cb.on_destroyed = [this]() {
+        qr_host_.active = false;
+        qr_host_.backend.Shutdown();
+    };
+
+    EnsureSecondaryHost(qr_host_, L"My QR Code", 360, 440, std::move(cb), false);
 }
 
 void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {

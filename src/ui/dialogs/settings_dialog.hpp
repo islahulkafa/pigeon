@@ -1,0 +1,59 @@
+#pragma once
+
+#include "session/settings.hpp"
+#include "ui/layout/theme.hpp"
+#include "ui/layout/widget_state.hpp"
+
+#include "include/core/SkCanvas.h"
+#include "include/core/SkFont.h"
+#include "include/core/SkRect.h"
+
+#include <functional>
+#include <string>
+
+namespace pigeon {
+
+class SettingsDialog {
+public:
+    void Open(const SessionSettings& current, bool start_with_windows, bool explorer_menu,
+              std::function<void(SessionSettings, bool, bool)> on_save,
+              std::function<std::optional<std::filesystem::path>()> on_browse_folder);
+
+    void Render(SkCanvas* canvas, float w, float h, const SkFont& font_body,
+                const SkFont& font_small, const ThemePalette& palette, bool show_cursor);
+    void OnMouseMove(float x, float y);
+    void OnMouseButton(bool down, float x, float y);
+    void OnKey(std::uint32_t vk, bool down, bool ctrl, bool shift);
+    void OnChar(std::uint32_t codepoint);
+
+    [[nodiscard]] bool ShouldClose() const noexcept { return close_requested_; }
+
+private:
+    [[nodiscard]] TextInputState* FocusedInput() noexcept;
+
+    SessionSettings draft_{};
+    TextInputState name_input_;
+    TextInputState dir_input_;
+    DropdownState theme_dropdown_;
+
+    SkRect name_rect_{};
+    SkRect dir_rect_{};
+    SkRect browse_rect_{};
+    SkRect tray_check_rect_{};
+    SkRect auto_accept_rect_{};
+    SkRect startup_check_rect_{};
+    SkRect explorer_check_rect_{};
+    SkRect theme_rect_{};
+    SkRect save_rect_{};
+    SkRect cancel_rect_{};
+
+    bool start_with_windows_{false};
+    bool explorer_menu_{false};
+    std::function<void(SessionSettings, bool, bool)> on_save_;
+    std::function<std::optional<std::filesystem::path>()> on_browse_;
+    float mouse_x_{0.0F};
+    float mouse_y_{0.0F};
+    bool close_requested_{false};
+};
+
+} // namespace pigeon

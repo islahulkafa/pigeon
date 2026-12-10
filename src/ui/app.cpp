@@ -1,0 +1,417 @@
+#include "ui/app.hpp"
+
+#include "core/version.hpp"
+#include "ui/layout/ipc_codec.hpp"
+
+#include "include/core/SkFontStyle.h"
+#include "include/core/SkTypeface.h"
+
+#include <algorithm>
+#include <format>
+
+namespace pigeon {
+
+PigeonApp::~PigeonApp() noexcept { Shutdown(); }
+
+bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
+    settings_ = SessionSettings::Default();
+    if (auto loaded = LoadSettings(settings_.data_dir / "settings.dat"); loaded.has_value()) {
+        settings_ = *loaded;
+    }
+    if (auto ui_loaded = LoadUiState(settings_.data_dir / "ui_state.dat"); ui_loaded.has_value()) {
+        ui_state_ = *ui_loaded;
+        sidebar_visible_ = ui_state_.sidebar_visible;
+        inspector_open_ = ui_state_.inspector_open;
+        split_.bottom_height = std::clamp(ui_state_.split_bottom_height, 110.0F, 440.0F);
+    }
+
+    search_input_.placeholder = "Filter...";
+
+    Win32Callbacks cb{};
+    cb.on_resize = [this](int w, int h, bool minimized) {
+        if (!minimized && w > 0 && h > 0) {
+            backend_.Resize(w, h);
+            RebuildLayout();
+            window_.RequestRedraw();
+        }
+    };
+    cb.on_dpi_changed = [this](float) {
+        RebuildLayout();
+        window_.RequestRedraw();
+    };
+    cb.on_paint = [this]() { RenderFrame(); };
+    cb.on_wake = [this]() { OnWakeFromSession(); };
+    cb.on_cursor_tick = [this]() {
+        cursor_visible_ = !cursor_visible_;
+        window_.RequestRedraw();
+    };
+    cb.on_system_settings_changed = [this]() {
+        if (settings_.theme_mode == ThemeMode::System) {
+            ApplyThemeMode(ThemeMode::System);
+        }
+    };
+    cb.on_mouse_move = [this](float x, float y) { OnMouseMove(x, y); };
+    cb.on_mouse_button = [this](MouseButton b, bool d, float x, float y, bool c, bool s) {
+        OnMouseButton(b, d, x, y, c, s);
+    };
+    cb.on_mouse_wheel = [this](float dy, float x, float y, bool) { OnMouseWheel(dy, x, y); };
+    cb.on_key = [this](std::uint32_t vk, bool d, bool c, bool s, bool a) { OnKey(vk, d, c, s, a); };
+    cb.on_char = [this](std::uint32_t cp) { OnChar(cp); };
+    cb.on_drop_files = [this](std::vector<std::filesystem::path> paths, float x, float y) {
+        OnDropFiles(std::move(paths), x, y);
+    };
+    cb.on_drag_state = [this](bool active, std::string hint, float x, float y) {
+        drag_overlay_active_ = active;
+        drag_overlay_hint_ = std::move(hint);
+        const float dpi = std::max(1.0F, window_.DpiScale());
+        drop_hover_row_ = active ? HitTestTableRow(x / dpi, y / dpi) : std::nullopt;
+        window_.RequestRedraw();
+    };
+    cb.on_ipc_args = [this](std::vector<std::string> args) {
+        const StartupArgs parsed = ParseStartupArgs(args);
+        std::vector<std::filesystem::path> valid_paths;
+        std::error_code ec;
+        for (const auto& s : parsed.send_paths) {
+            auto p = std::filesystem::path(std::u8string(s.begin(), s.end()));
+            if (std::filesystem::exists(p, ec)) {
+                valid_paths.push_back(std::move(p));
+            }
+        }
+        if (!valid_paths.empty()) {
+            OpenSendFilesWindow(std::move(valid_paths));
+        } else if (!parsed.start_minimized) {
+            window_.ShowAndRestore();
+        }
+    };
+    cb.on_tray_activate = [this]() { window_.RequestRedraw(); };
+    cb.on_tray_command = [this](std::uint32_t cmd) { OnTrayCommand(cmd); };
+    cb.on_close_requested = [this]() {
+        SaveUiStateNow();
+        if (!force_exit_ && settings_.stay_discoverable_in_tray) {
+            window_.ShowTrayBalloon(L"Pigeon", L"Running in system tray and staying discoverable.");
+            return true;
+        }
+        return false;
+    };
+    cb.on_destroyed = [this]() { Shutdown(); };
+
+    const StartupArgs parsed_init = ParseStartupArgs(initial_args);
+    std::vector<std::filesystem::path> valid_init_paths;
+    std::error_code ec;
+    for (const auto& s : parsed_init.send_paths) {
+        auto p = std::filesystem::path(std::u8string(s.begin(), s.end()));
+        if (std::filesystem::exists(p, ec)) {
+            valid_init_paths.push_back(std::move(p));
+        }
+    }
+
+    Win32WindowOptions main_opts{};
+    main_opts.initially_visible = !(parsed_init.start_minimized || !valid_init_paths.empty());
+
+    if (!window_.Create(L"Pigeon", ui_state_.window_w, ui_state_.window_h, std::move(cb),
+                        main_opts)) {
+        return false;
+    }
+    if (ui_state_.has_window_rect) {
+        window_.RestorePlacementState(WindowPlacementState{
+            .x = ui_state_.window_x,
+            .y = ui_state_.window_y,
+            .width = ui_state_.window_w,
+            .height = ui_state_.window_h,
+            .maximized = ui_state_.window_maximized,
+        });
+    }
+    if (!backend_.Initialize(window_.Hwnd(), window_.ClientWidth(), window_.ClientHeight())) {
+        return false;
+    }
+
+    InitFonts();
+    ApplyThemeMode(settings_.theme_mode);
+    window_.SetTrayDiscoverableChecked(settings_.stay_discoverable_in_tray);
+    window_.ResetCursorTimer(530);
+
+    session_.SetWakeCallback([this]() { window_.PostWake(); });
+    if (auto res = session_.Start(settings_); !res) {
+        return false;
+    }
+    snapshot_ = session_.Snapshot();
+    RebuildLayout();
+
+    if (!valid_init_paths.empty()) {
+        OpenSendFilesWindow(std::move(valid_init_paths));
+    } else if (!parsed_init.start_minimized) {
+        window_.RequestRedraw();
+    }
+    return true;
+}
+
+int PigeonApp::Run() { return window_.RunMessageLoop(); }
+
+void PigeonApp::Shutdown() noexcept {
+    if (shutting_down_) {
+        return;
+    }
+    shutting_down_ = true;
+    SaveUiStateNow();
+    CloseSecondaryHost(incoming_host_);
+    CloseSecondaryHost(pair_host_);
+    CloseSecondaryHost(add_device_host_);
+    CloseSecondaryHost(send_files_host_);
+    CloseSecondaryHost(send_text_host_);
+    CloseSecondaryHost(settings_host_);
+    CloseSecondaryHost(about_host_);
+    session_.SetWakeCallback({});
+    session_.Stop();
+    backend_.Shutdown();
+}
+
+void PigeonApp::InitFonts() {
+    auto fm = backend_.FontMgr();
+    sk_sp<SkTypeface> regular;
+    sk_sp<SkTypeface> semibold;
+    if (fm != nullptr) {
+        regular = fm->matchFamilyStyle("Segoe UI", SkFontStyle::Normal());
+        semibold = fm->matchFamilyStyle("Segoe UI", SkFontStyle(600, 5, SkFontStyle::kUpright_Slant));
+    }
+    font_body_ = SkFont(regular, 13.0F);
+    font_body_.setSubpixel(true);
+    font_small_ = SkFont(regular, 11.5F);
+    font_small_.setSubpixel(true);
+    font_header_ = SkFont(semibold ? semibold : regular, 14.5F);
+    font_header_.setSubpixel(true);
+}
+
+void PigeonApp::RebuildLayout() {
+    const float dpi = std::max(1.0F, window_.DpiScale());
+    const float logical_w = static_cast<float>(backend_.Width()) / dpi;
+    const float logical_h = static_cast<float>(backend_.Height()) / dpi;
+
+    YogaNode root;
+    root.SetFlexDirection(YGFlexDirectionColumn);
+
+    auto menu_n = std::make_unique<YogaNode>();
+    menu_n->SetHeight(24.0F);
+    auto* menu = root.AddChild(std::move(menu_n));
+
+    auto tool_n = std::make_unique<YogaNode>();
+    tool_n->SetHeight(36.0F);
+    auto* tool = root.AddChild(std::move(tool_n));
+
+    auto middle_n = std::make_unique<YogaNode>();
+    middle_n->SetFlexDirection(YGFlexDirectionRow);
+    middle_n->SetFlexGrow(1.0F);
+    auto* middle = root.AddChild(std::move(middle_n));
+
+    auto sb_n = std::make_unique<YogaNode>();
+    sb_n->SetWidth(sidebar_visible_ ? 188.0F : 0.0F);
+    if (!sidebar_visible_) {
+        sb_n->SetDisplay(YGDisplayNone);
+    }
+    auto* sb = middle->AddChild(std::move(sb_n));
+
+    auto content_n = std::make_unique<YogaNode>();
+    content_n->SetFlexDirection(YGFlexDirectionColumn);
+    content_n->SetFlexGrow(1.0F);
+    auto* content = middle->AddChild(std::move(content_n));
+
+    auto tbl_n = std::make_unique<YogaNode>();
+    tbl_n->SetFlexGrow(1.0F);
+    auto* tbl = content->AddChild(std::move(tbl_n));
+
+    auto split_n = std::make_unique<YogaNode>();
+    split_n->SetHeight(inspector_open_ ? 4.0F : 0.0F);
+    auto* split = content->AddChild(std::move(split_n));
+
+    auto insp_n = std::make_unique<YogaNode>();
+    insp_n->SetHeight(inspector_open_ ? split_.bottom_height : 0.0F);
+    auto* insp = content->AddChild(std::move(insp_n));
+
+    auto strip_n = std::make_unique<YogaNode>();
+    strip_n->SetHeight(24.0F);
+    auto* strip = content->AddChild(std::move(strip_n));
+
+    auto status_n = std::make_unique<YogaNode>();
+    status_n->SetHeight(24.0F);
+    auto* status = root.AddChild(std::move(status_n));
+
+    root.Calculate(logical_w, logical_h);
+
+    menubar_rect_ = ToSkRect(menu->AbsoluteRect());
+    toolbar_rect_ = ToSkRect(tool->AbsoluteRect());
+    sidebar_rect_ = ToSkRect(sb->AbsoluteRect());
+    table_rect_ = ToSkRect(tbl->AbsoluteRect());
+    split_rect_ = ToSkRect(split->AbsoluteRect());
+    inspector_rect_ = ToSkRect(insp->AbsoluteRect());
+    inspector_tab_strip_rect_ = ToSkRect(strip->AbsoluteRect());
+    statusbar_rect_ = ToSkRect(status->AbsoluteRect());
+}
+
+void PigeonApp::OnWakeFromSession() {
+    snapshot_ = session_.Snapshot();
+
+    // Update taskbar progress for active transfers
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+    bool has_active = false;
+    bool has_pending = false;
+    if (snapshot_) {
+        for (const auto& t : snapshot_->transfers) {
+            if (t.status == TransferStatus::Transferring) {
+                has_active = true;
+                done += t.bytes_transferred;
+                total += t.total_bytes;
+            } else if (t.status == TransferStatus::PendingAccept) {
+                has_pending = true;
+            }
+        }
+    }
+    window_.SetTaskbarProgress(has_active ? TaskbarProgressMode::Normal : TaskbarProgressMode::None,
+                               done, total);
+    window_.SetPreventSleep(has_active || has_pending);
+
+    if (snapshot_) {
+        const bool fg = window_.IsForeground();
+        for (const auto& t : snapshot_->transfers) {
+            auto it = notified_transfer_states_.find(t.id);
+            const bool changed = (it == notified_transfer_states_.end() || it->second != t.status);
+            if (changed) {
+                notified_transfer_states_[t.id] = t.status;
+                if (!fg && settings_.stay_discoverable_in_tray) {
+                    auto to_wide = [](std::string_view utf8) {
+                        if (utf8.empty()) {
+                            return std::wstring{};
+                        }
+                        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                                          static_cast<int>(utf8.size()), nullptr, 0);
+                        std::wstring w(static_cast<std::size_t>(std::max(0, n)), L'\0');
+                        if (n > 0) {
+                            MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                                static_cast<int>(utf8.size()), w.data(), n);
+                        }
+                        return w;
+                    };
+                    if (t.status == TransferStatus::Completed) {
+                        window_.ShowTrayBalloon(
+                            L"Transfer Complete",
+                            L"Completed transfer with " + to_wide(t.peer_name) + L".");
+                    } else if (t.status == TransferStatus::Failed) {
+                        window_.ShowTrayBalloon(
+                            L"Transfer Failed",
+                            L"Transfer with " + to_wide(t.peer_name) + L" failed.");
+                    }
+                }
+            }
+        }
+    }
+
+    if (snapshot_ && snapshot_->auto_copy_seq > last_auto_copy_seq_) {
+        last_auto_copy_seq_ = snapshot_->auto_copy_seq;
+        if (!snapshot_->auto_copy_text.empty()) {
+            Win32Window::SetClipboardText(window_.Hwnd(), snapshot_->auto_copy_text);
+            if (window_.IsMinimized() && settings_.stay_discoverable_in_tray) {
+                window_.ShowTrayBalloon(L"Pigeon", L"Copied received text to clipboard.");
+            }
+        }
+    }
+
+    if (send_files_host_.active && snapshot_) {
+        send_files_dialog_.UpdatePeers(snapshot_->peers);
+        send_files_host_.window.RequestRedraw();
+    }
+    CheckPendingRequests();
+    window_.RequestRedraw();
+}
+
+void PigeonApp::CheckPendingRequests() {
+    if (!snapshot_) {
+        return;
+    }
+    if (snapshot_->pending_requests.empty()) {
+        active_prompt_request_id_ = 0;
+        return;
+    }
+    const auto& req = snapshot_->pending_requests.front();
+    if (req.request_id == active_prompt_request_id_) {
+        return;
+    }
+    active_prompt_request_id_ = req.request_id;
+    if (!window_.IsForeground() && settings_.stay_discoverable_in_tray &&
+        req.request_id != last_notified_request_id_) {
+        last_notified_request_id_ = req.request_id;
+        window_.ShowTrayBalloon(
+            L"Incoming Pigeon Request",
+            req.is_pair_request ? L"A nearby device wants to pair."
+                                : (req.is_text_request ? L"Incoming text snippet waiting."
+                                                       : L"Incoming file transfer waiting."));
+    }
+    if (req.is_pair_request) {
+        OpenPairDialog(req);
+    } else {
+        OpenIncomingDialog(req);
+    }
+}
+
+void PigeonApp::ApplyThemeMode(ThemeMode mode) {
+    settings_.theme_mode = mode;
+    const bool dark =
+        (mode == ThemeMode::Dark) || (mode == ThemeMode::System && SystemPrefersDarkTheme());
+    ApplyTheme(dark);
+}
+
+void PigeonApp::ApplyTheme(bool dark) {
+    dark_theme_ = dark;
+    palette_ = dark ? ThemePalette::Dark() : ThemePalette::Light();
+    window_.SetDarkTitleBar(dark);
+    if (incoming_host_.active) {
+        incoming_host_.window.SetDarkTitleBar(dark);
+        incoming_host_.window.RequestRedraw();
+    }
+    if (pair_host_.active) {
+        pair_host_.window.SetDarkTitleBar(dark);
+        pair_host_.window.RequestRedraw();
+    }
+    if (add_device_host_.active) {
+        add_device_host_.window.SetDarkTitleBar(dark);
+        add_device_host_.window.RequestRedraw();
+    }
+    if (settings_host_.active) {
+        settings_host_.window.SetDarkTitleBar(dark);
+        settings_host_.window.RequestRedraw();
+    }
+    if (about_host_.active) {
+        about_host_.window.SetDarkTitleBar(dark);
+        about_host_.window.RequestRedraw();
+    }
+    window_.RequestRedraw();
+}
+
+void PigeonApp::SaveUiStateNow() const noexcept {
+    const auto pl = window_.GetPlacementState();
+    UiState st{};
+    st.has_window_rect = true;
+    st.window_x = pl.x;
+    st.window_y = pl.y;
+    st.window_w = pl.width;
+    st.window_h = pl.height;
+    st.window_maximized = pl.maximized;
+    st.split_bottom_height = split_.bottom_height;
+    st.inspector_open = inspector_open_;
+    st.sidebar_visible = sidebar_visible_;
+    (void)SaveUiStateAtomic(settings_.data_dir / "ui_state.dat", st);
+}
+
+std::vector<const PeerSnapshot*> PigeonApp::FilteredPeers(const SessionSnapshot& snap) const {
+    std::vector<const PeerSnapshot*> out;
+    for (const auto& p : snap.peers) {
+        if (!search_input_.text.empty()) {
+            if (p.device_name.find(search_input_.text) == std::string::npos &&
+                p.endpoint.ToString().find(search_input_.text) == std::string::npos) {
+                continue;
+            }
+        }
+        out.push_back(&p);
+    }
+    return out;
+}
+
+} // namespace pigeon

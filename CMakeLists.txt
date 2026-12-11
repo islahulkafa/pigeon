@@ -17,6 +17,19 @@ if(WIN32)
     endif()
 endif()
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(
+        $<$<CONFIG:Release>:-flto=thin>
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+    )
+    if(WIN32)
+        add_link_options($<$<CONFIG:Release>:-Wl,/OPT:REF,/OPT:ICF>)
+    else()
+        add_link_options($<$<CONFIG:Release>:-flto=thin> $<$<CONFIG:Release>:-Wl,--gc-sections>)
+    endif()
+endif()
+
 if(NOT ANDROID)
     include(CTest)
 endif()

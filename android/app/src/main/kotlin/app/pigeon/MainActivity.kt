@@ -57,17 +57,20 @@ import app.pigeon.ui.sheets.IncomingTransferSheet
 import app.pigeon.ui.sheets.PairingVerificationSheet
 import app.pigeon.ui.sheets.QrConnectSheet
 import app.pigeon.ui.sheets.SendToPeerSheet
+import app.pigeon.ui.sheets.WebShareSheet
 import app.pigeon.ui.theme.PigeonPalette
 import app.pigeon.ui.theme.PigeonTheme
 import app.pigeon.ui.theme.PigeonThemeMode
 import app.pigeon.ui.theme.ThemePreferences
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ThemePreferences.init(this)
-        PigeonBridge.ensureStarted(this)
+        PigeonBridge.ensureStartedAsync(this)
         setContent {
             val themeMode by ThemePreferences.themeMode.collectAsState()
             val isDark = when (themeMode) {
@@ -94,15 +97,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        PigeonBridge.ensureStarted(this)
-        PigeonBridge.setDiscoverable(true)
-        PigeonBridge.refreshDiscovery()
+        PigeonBridge.ensureStartedAsync(this) {
+            PigeonBridge.setDiscoverable(true)
+            PigeonBridge.refreshDiscovery()
+        }
     }
 
     override fun onStop() {
         super.onStop()
         if (!PigeonBridge.backgroundDiscoverable.value) {
             PigeonBridge.setDiscoverable(false)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && PigeonBridge.snapshot.value.clipboardSyncEnabled) {
+            PigeonBridge.pushClipboardFromDevice(this)
         }
     }
 }
@@ -121,14 +132,25 @@ private fun PigeonRootScreen(
     val pendingShareUris by PigeonBridge.pendingShareUris.collectAsState()
     val pendingShareText by PigeonBridge.pendingShareText.collectAsState()
     val bgDiscoverable by PigeonBridge.backgroundDiscoverable.collectAsState()
+    val restoredSends by PigeonBridge.restoredSends.collectAsState()
+    val partialCacheInfo by PigeonBridge.partialCacheInfo.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var targetPeerForPicker by remember { mutableStateOf<PeerItem?>(null) }
-    var sendSheetPeer by remember { mutableStateOf<PeerItem?>(null) }
+    var targetPeersForPicker by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
+    var sendSheetPeers by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
     var showAddByIp by remember { mutableStateOf(false) }
     var showQrSheet by remember { mutableStateOf(false) }
+    var showWebShareSheet by remember { mutableStateOf(false) }
     var lastAutoCopySeq by remember { mutableLongStateOf(0L) }
-    var localEndpoints by remember { mutableStateOf(NetworkAddressProvider.activeIpv4Endpoints()) }
+    var localEndpoints by remember { mutableStateOf<List<LocalNetworkEndpoint>>(emptyList()) }
+
+    fun refreshLocalEndpoints() {
+        scope.launch {
+            localEndpoints = withContext(Dispatchers.IO) {
+                NetworkAddressProvider.activeIpv4Endpoints()
+            }
+        }
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -141,33 +163,35 @@ private fun PigeonRootScreen(
     }
 
     LaunchedEffect(snap.peers.size, snap.tcpPort) {
-        localEndpoints = NetworkAddressProvider.activeIpv4Endpoints()
+        localEndpoints = withContext(Dispatchers.IO) {
+            NetworkAddressProvider.activeIpv4Endpoints()
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val peer = targetPeerForPicker
-        if (peer != null && uris.isNotEmpty()) {
-            PigeonBridge.sendUris(context, peer, uris)
+        val targets = targetPeersForPicker
+        if (targets.isNotEmpty() && uris.isNotEmpty()) {
+            PigeonBridge.sendUrisToPeers(context, targets, uris)
             selectedTab = 1
         }
-        targetPeerForPicker = null
+        targetPeersForPicker = emptyList()
     }
 
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
-        val peer = targetPeerForPicker
-        if (peer != null && treeUri != null) {
+        val targets = targetPeersForPicker
+        if (targets.isNotEmpty() && treeUri != null) {
             selectedTab = 1
-            PigeonBridge.sendFolderTree(context, peer, treeUri) { ok ->
+            PigeonBridge.sendFolderTreeToPeers(context, targets, treeUri) { ok ->
                 if (!ok) {
                     scope.launch { snackbarHostState.showSnackbar("Selected folder has no readable files") }
                 }
             }
         }
-        targetPeerForPicker = null
+        targetPeersForPicker = emptyList()
     }
 
     val activeTransferCount = snap.transfers.count { it.status == 0 || it.status == 1 }
@@ -242,7 +266,21 @@ private fun PigeonRootScreen(
                     if (selectedTab == 0) {
                         IconButton(
                             onClick = {
-                                localEndpoints = NetworkAddressProvider.activeIpv4Endpoints()
+                                refreshLocalEndpoints()
+                                showWebShareSheet = true
+                            },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                imageVector = PigeonIcons.Globe,
+                                contentDescription = "Web Share",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                refreshLocalEndpoints()
                                 showQrSheet = true
                             },
                             modifier = Modifier.size(40.dp),
@@ -267,7 +305,7 @@ private fun PigeonRootScreen(
                         }
                         IconButton(
                             onClick = {
-                                localEndpoints = NetworkAddressProvider.activeIpv4Endpoints()
+                                refreshLocalEndpoints()
                                 PigeonBridge.refreshDiscovery()
                             },
                             modifier = Modifier.size(40.dp),
@@ -303,26 +341,53 @@ private fun PigeonRootScreen(
                     PigeonBridge.clearPendingShareText()
                 },
                 onCopyEndpoint = { addr -> copyToClipboard("Pigeon Address", addr, "Address copied") },
+                onPushClipboard = {
+                    val sentCount = PigeonBridge.pushClipboardFromDevice(context)
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (sentCount > 0) "Synced to ${formatCount(sentCount, "device")}"
+                            else "Nothing to sync"
+                        )
+                    }
+                },
                 onAddByIp = { showAddByIp = true },
                 onRefresh = {
-                    localEndpoints = NetworkAddressProvider.activeIpv4Endpoints()
+                    refreshLocalEndpoints()
                     PigeonBridge.refreshDiscovery()
                 },
                 onSend = { peer ->
                     val sharedText = pendingShareText
                     when {
                         !sharedText.isNullOrBlank() -> {
-                            PigeonBridge.sendText(peer, sharedText)
+                            PigeonBridge.sendTextToPeers(listOf(peer), sharedText)
                             PigeonBridge.clearPendingShareText()
                             selectedTab = 1
                         }
                         pendingShareUris.isNotEmpty() -> {
-                            PigeonBridge.sendUris(context, peer, pendingShareUris)
+                            PigeonBridge.sendUrisToPeers(context, listOf(peer), pendingShareUris)
                             PigeonBridge.clearPendingShareUris()
                             selectedTab = 1
                         }
                         else -> {
-                            sendSheetPeer = peer
+                            sendSheetPeers = listOf(peer)
+                        }
+                    }
+                },
+                onSendMultiple = { peers ->
+                    val sharedText = pendingShareText
+                    when {
+                        !sharedText.isNullOrBlank() -> {
+                            PigeonBridge.sendTextToPeers(peers, sharedText)
+                            PigeonBridge.clearPendingShareText()
+                            selectedTab = 1
+                        }
+                        pendingShareUris.isNotEmpty() -> {
+                            PigeonBridge.sendUrisToPeers(context, peers, pendingShareUris)
+                            PigeonBridge.clearPendingShareUris()
+                            selectedTab = 1
+                        }
+                        else -> {
+                            sendSheetPeers = peers
                         }
                     }
                 },
@@ -332,11 +397,14 @@ private fun PigeonRootScreen(
 
             1 -> ActivityScreen(
                 transfers = snap.transfers,
+                restoredSends = restoredSends,
                 history = snap.history,
                 onCancelTransfer = { id -> PigeonBridge.cancelTransfer(id) },
                 onPauseTransfer = { id -> PigeonBridge.pauseTransfer(id) },
                 onResumeTransfer = { id -> PigeonBridge.resumeTransfer(id) },
                 onRetryTransfer = { id -> PigeonBridge.retryTransfer(context, id) },
+                onResumeRestored = { item -> PigeonBridge.resumeRestoredSend(context, item) },
+                onDismissRestored = { id -> PigeonBridge.dismissRestoredSend(context, id) },
                 onClearHistory = { PigeonBridge.clearHistory() },
                 onOpenUri = ::openContentUri,
                 onCopyText = { txt -> copyToClipboard("Pigeon Text", txt, "Text copied") },
@@ -348,14 +416,19 @@ private fun PigeonRootScreen(
                 snap = snap,
                 bgDiscoverable = bgDiscoverable,
                 themeMode = themeMode,
+                partialCacheInfo = partialCacheInfo,
                 onToggleBg = { enabled ->
                     if (enabled) ReceiveService.start(context) else ReceiveService.stop(context)
                 },
-                onSaveSettings = { name, autoAccept ->
-                    PigeonBridge.updateSettings(name, autoAccept)
+                onSaveSettings = { name, autoAccept, clipboardSync, sendLimitBps, recvLimitBps ->
+                    PigeonBridge.updateSettings(name, autoAccept, clipboardSync, sendLimitBps, recvLimitBps)
                     scope.launch { snackbarHostState.showSnackbar("Settings saved") }
                 },
                 onSelectThemeMode = onSelectThemeMode,
+                onClearPartialCache = {
+                    PigeonBridge.clearPartialCache(context)
+                    scope.launch { snackbarHostState.showSnackbar("Partial downloads cleared") }
+                },
                 onCopyFingerprint = { fp -> copyToClipboard("Pigeon Fingerprint", fp, "Fingerprint copied") },
                 onRevokeTrusted = { fp -> PigeonBridge.removeTrusted(fp) },
                 modifier = Modifier.padding(innerPadding),
@@ -401,24 +474,24 @@ private fun PigeonRootScreen(
         }
     }
 
-    val sheetPeer = sendSheetPeer
-    if (sheetPeer != null) {
+    val sheetPeers = sendSheetPeers
+    if (sheetPeers.isNotEmpty()) {
         SendToPeerSheet(
-            peer = sheetPeer,
-            initialClipboard = remember(sheetPeer) { readClipboardText() },
+            peers = sheetPeers,
+            initialClipboard = remember(sheetPeers) { readClipboardText() },
             onPickFiles = {
-                targetPeerForPicker = sheetPeer
+                targetPeersForPicker = sheetPeers
                 filePicker.launch(arrayOf("*/*"))
             },
             onPickFolder = {
-                targetPeerForPicker = sheetPeer
+                targetPeersForPicker = sheetPeers
                 folderPicker.launch(null)
             },
             onSendText = { txt ->
-                PigeonBridge.sendText(sheetPeer, txt)
+                PigeonBridge.sendTextToPeers(sheetPeers, txt)
                 selectedTab = 1
             },
-            onDismiss = { sendSheetPeer = null },
+            onDismiss = { sendSheetPeers = emptyList() },
         )
     }
 
@@ -449,6 +522,14 @@ private fun PigeonRootScreen(
             onPasteFromClipboard = ::readClipboardText,
             onCopyLink = { uri -> copyToClipboard("Pigeon Connect Link", uri, "Connect link copied") },
             onDismiss = { showQrSheet = false },
+        )
+    }
+
+    if (showWebShareSheet) {
+        WebShareSheet(
+            localEndpoints = localEndpoints,
+            onCopyLink = { url -> copyToClipboard("Pigeon Web Share", url, "Web Share link copied") },
+            onDismiss = { showWebShareSheet = false },
         )
     }
 }

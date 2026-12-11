@@ -121,6 +121,8 @@ Result<std::vector<std::uint8_t>> EncodeMessage(const ProtocolMessage& msg) {
         if (offer->manifest.entries.size() > kMaxManifestEntries) {
             return MakeError(ErrorCode::OutOfRange, "Offer exceeds max manifest entries");
         }
+        out.reserve(7U + offer->manifest.sender_name.size() +
+                    offer->manifest.entries.size() * 32U);
         out.push_back(static_cast<std::uint8_t>(MessageType::Offer));
         if (auto r = WriteStringU16(out, offer->manifest.sender_name); !r) {
             return std::unexpected(r.error());
@@ -211,6 +213,7 @@ Result<std::vector<std::uint8_t>> EncodeMessage(const ProtocolMessage& msg) {
         if (to->text.empty() || to->text.size() > kMaxTextMessageBytes) {
             return MakeError(ErrorCode::InvalidArgument, "TextOffer payload must be 1..60 KiB");
         }
+        out.reserve(5U + to->sender_name.size() + to->text.size());
         out.push_back(static_cast<std::uint8_t>(MessageType::TextOffer));
         if (auto r = WriteStringU16(out, to->sender_name); !r) {
             return std::unexpected(r.error());
@@ -226,6 +229,23 @@ Result<std::vector<std::uint8_t>> EncodeMessage(const ProtocolMessage& msg) {
         out.push_back(static_cast<std::uint8_t>(MessageType::FileResume));
         WriteU32(out, fr->file_index);
         WriteU64(out, fr->start_offset);
+        return out;
+    }
+
+    if (const auto* cs = std::get_if<ClipboardSyncMessage>(&msg)) {
+        if (cs->text.empty() || cs->text.size() > kMaxTextMessageBytes) {
+            return MakeError(ErrorCode::InvalidArgument,
+                             "ClipboardSync payload must be 1..60 KiB");
+        }
+        out.reserve(5U + 32U + cs->sender_name.size() + cs->text.size());
+        out.push_back(static_cast<std::uint8_t>(MessageType::ClipboardSync));
+        if (auto r = WriteStringU16(out, cs->sender_name); !r) {
+            return std::unexpected(r.error());
+        }
+        out.insert(out.end(), cs->content_sha256.begin(), cs->content_sha256.end());
+        if (auto r = WriteStringU16(out, cs->text); !r) {
+            return std::unexpected(r.error());
+        }
         return out;
     }
 
@@ -403,6 +423,30 @@ Result<ProtocolMessage> DecodeMessage(std::span<const std::uint8_t> bytes) {
             return MakeError(ErrorCode::ParseError, "Invalid FileResume message");
         }
         return ProtocolMessage{FileResumeMessage{.file_index = *idx, .start_offset = *off}};
+    }
+    case MessageType::ClipboardSync: {
+        auto sender = r.ReadStringU16();
+        if (!sender) {
+            return std::unexpected(sender.error());
+        }
+        auto hash_bytes = r.ReadBytes(32U);
+        if (!hash_bytes) {
+            return std::unexpected(hash_bytes.error());
+        }
+        auto text = r.ReadStringU16();
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        if (text->empty() || text->size() > kMaxTextMessageBytes || r.Remaining() != 0U) {
+            return MakeError(ErrorCode::ParseError, "Invalid ClipboardSync message");
+        }
+        Sha256Digest digest{};
+        std::memcpy(digest.data(), hash_bytes->data(), 32U);
+        return ProtocolMessage{ClipboardSyncMessage{
+            .sender_name = std::move(*sender),
+            .content_sha256 = digest,
+            .text = std::move(*text),
+        }};
     }
     case MessageType::Continuation:
     default:

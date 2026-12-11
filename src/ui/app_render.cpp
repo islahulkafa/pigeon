@@ -1,7 +1,6 @@
 #include "ui/app.hpp"
 
 #include "ui/layout/table_model.hpp"
-#include "ui/widgets/widgets.hpp"
 
 #include "include/core/SkRRect.h"
 
@@ -70,8 +69,8 @@ void PigeonApp::RenderFrame() {
     canvas->scale(dpi, dpi);
     canvas->clear(ToSkColor(palette_.bg_surface));
 
-    const SessionSnapshot empty_snap;
-    const SessionSnapshot& snap = snapshot_ ? *snapshot_ : empty_snap;
+    static const SessionSnapshot kEmptySnap;
+    const SessionSnapshot& snap = snapshot_ ? *snapshot_ : kEmptySnap;
 
     tooltip_zones_.clear();
     DrawMenuBar(canvas, menubar_rect_);
@@ -182,24 +181,19 @@ void PigeonApp::DrawToolbar(SkCanvas* canvas, SkRect area, const SessionSnapshot
     toolbar_buttons_ = {
         ToolbarButtonDef{IconId::Send, "Send Files...", {}, true, has_peer, palette_.text_on_accent},
         ToolbarButtonDef{IconId::Folder, "Send Folder...", {}, false, has_peer, palette_.icon_orange},
-        ToolbarButtonDef{IconId::FileText, "Send Text / Clipboard... (Ctrl+T)", {}, false, has_peer,
-                         palette_.icon_blue},
-        ToolbarButtonDef{IconId::Plus, "Add Device by IP...", {}, false, true, palette_.icon_blue},
-        ToolbarButtonDef{IconId::QrCode, "My QR Code...", {}, false, true, palette_.icon_blue},
-        ToolbarButtonDef{IconId::Refresh, "Refresh Nearby Devices", {}, false, true,
-                         palette_.icon_teal},
-        ToolbarButtonDef{IconId::Shield, "Pair Selected Device", {}, false, has_peer,
-                         palette_.icon_green},
+        ToolbarButtonDef{IconId::FileText, "Send Text...", {}, false, has_peer, palette_.icon_blue},
+        ToolbarButtonDef{IconId::Plus, "Add Device...", {}, false, true, palette_.icon_blue},
+        ToolbarButtonDef{IconId::QrCode, "QR Code...", {}, false, true, palette_.icon_blue},
+        ToolbarButtonDef{IconId::Globe, "Web Share...", {}, false, true, palette_.icon_teal},
+        ToolbarButtonDef{IconId::Refresh, "Refresh", {}, false, true, palette_.icon_teal},
+        ToolbarButtonDef{IconId::Shield, "Pair", {}, false, has_peer, palette_.icon_green},
         ToolbarButtonDef{can_resume_tx ? IconId::Play : IconId::Pause,
-                         can_resume_tx ? "Resume Transfer"
-                                       : (can_pause_tx ? "Pause Transfer"
-                                                       : "Pause / Resume Transfer"),
+                         can_resume_tx ? "Resume" : (can_pause_tx ? "Pause" : "Pause / Resume"),
                          {},
                          false,
                          can_pause_tx || can_resume_tx,
                          can_resume_tx ? palette_.icon_green : palette_.status_warning},
-        ToolbarButtonDef{IconId::Close, "Cancel Transfer", {}, false, has_active_tx,
-                         palette_.icon_red},
+        ToolbarButtonDef{IconId::Close, "Cancel", {}, false, has_active_tx, palette_.icon_red},
         ToolbarButtonDef{IconId::Settings, "Settings...", {}, false, true, palette_.text_secondary},
     };
 
@@ -207,7 +201,7 @@ void PigeonApp::DrawToolbar(SkCanvas* canvas, SkRect area, const SessionSnapshot
     const float btn_sz = 32.0F;
     const float btn_y = area.centerY() - btn_sz * 0.5F;
     for (std::size_t i = 0; i < toolbar_buttons_.size(); ++i) {
-        if (i == 3U || i == 9U) {
+        if (i == 3U || i == 10U) {
             SkPaint sep;
             sep.setColor(ToSkColor(palette_.border_subtle));
             canvas->drawLine(x + 3.0F, area.top() + 7.0F, x + 3.0F, area.bottom() - 7.0F, sep);
@@ -305,7 +299,7 @@ void PigeonApp::DrawMainTable(SkCanvas* canvas, SkRect area, const SessionSnapsh
     } else if (active_section_ == SidebarSection::History) {
         headers = {"Peer", "Direction", "Files", "Size", "Status", "Notes"};
     } else {
-        headers = {"Device Name", "Fingerprint", "Paired", "Auto-Accept", "Status", ""};
+        headers = {"Device", "Fingerprint", "Auto-Accept", "", "", ""};
     }
 
     float cx = area.left();
@@ -342,12 +336,11 @@ void PigeonApp::DrawMainTable(SkCanvas* canvas, SkRect area, const SessionSnapsh
     if (total_rows == 0U) {
         const std::string_view empty_msg =
             active_section_ == SidebarSection::Nearby
-                ? "Listening for nearby Pigeon devices on LAN... (or click + to add by IP)"
+                ? "No nearby devices"
                 : (active_section_ == SidebarSection::Transfers
-                       ? "No active transfers. Select a nearby device or drop files on a device row."
-                       : (active_section_ == SidebarSection::History
-                              ? "No completed transfers yet."
-                              : "No paired devices yet. Pair a device to skip accept prompts."));
+                       ? "No active transfers"
+                       : (active_section_ == SidebarSection::History ? "No history"
+                                                                      : "No paired devices"));
         DrawTextBox(canvas, empty_msg, font_body_, palette_.text_muted, body_r, TextAlign::Center);
         return;
     }
@@ -361,7 +354,12 @@ void PigeonApp::DrawMainTable(SkCanvas* canvas, SkRect area, const SessionSnapsh
         const float y = body_r.top() + vis.first_row_y + static_cast<float>(r - vis.first) * kRowH;
         const SkRect row_r = SkRect::MakeXYWH(body_r.left(), y, body_r.width(), kRowH);
 
-        const bool selected = selected_row_.has_value() && *selected_row_ == r;
+        bool selected = selected_row_.has_value() && *selected_row_ == r;
+        if (active_section_ == SidebarSection::Nearby) {
+            if (r < peers.size() && IsPeerSelected(peers[r]->fingerprint)) {
+                selected = true;
+            }
+        }
         const bool drop_target =
             drag_overlay_active_ && active_section_ == SidebarSection::Nearby &&
             drop_hover_row_.has_value() && *drop_hover_row_ == r;
@@ -407,7 +405,7 @@ void PigeonApp::DrawMainTable(SkCanvas* canvas, SkRect area, const SessionSnapsh
             DrawTextBox(canvas, t.direction == TransferDirection::Send ? "Send" : "Receive",
                         font_small_, sub_fg, cell(1));
             DrawTextBox(canvas,
-                        t.current_file.empty() ? std::format("{} files", t.file_count)
+                        t.current_file.empty() ? FormatCount(t.file_count, "file", "files")
                                                : t.current_file,
                         font_small_, sub_fg, cell(2));
             DrawTextBox(canvas, FormatBytes(t.total_bytes), font_small_, sub_fg, cell(3));
@@ -447,11 +445,8 @@ void PigeonApp::DrawMainTable(SkCanvas* canvas, SkRect area, const SessionSnapsh
             const auto& d = snap.trusted_devices[r];
             DrawTextBox(canvas, d.display_name, font_body_, fg, cell(0));
             DrawTextBox(canvas, FingerprintToHex(d.fingerprint), font_small_, sub_fg, cell(1));
-            DrawTextBox(canvas, "Trusted", font_small_, palette_.status_active, cell(2));
             DrawTextBox(canvas, settings_.auto_accept_trusted ? "Enabled" : "Prompt", font_small_,
-                        sub_fg, cell(3));
-            DrawTextBox(canvas, "Right-click to revoke", font_small_, sub_fg, cell(4));
-            (void)cell(5);
+                        sub_fg, cell(2));
         }
     }
 
@@ -486,8 +481,9 @@ void PigeonApp::DrawInspector(SkCanvas* canvas, SkRect area, const SessionSnapsh
                             SkRect::MakeXYWH(area.left() + pad, y, area.width() - 2 * pad, 18.0F));
                 y += 20.0F;
                 DrawTextBox(canvas,
-                            p.trusted ? "Trust: Paired (auto-accept enabled)"
-                                      : "Trust: Untrusted (confirmation prompt required)",
+                            p.trusted ? (settings_.auto_accept_trusted ? "Trust: Paired (auto-accept)"
+                                                                       : "Trust: Paired")
+                                      : "Trust: Untrusted",
                             font_small_, palette_.text_secondary,
                             SkRect::MakeXYWH(area.left() + pad, y, area.width() - 2 * pad, 18.0F));
                 canvas->restore();
@@ -555,10 +551,7 @@ void PigeonApp::DrawInspector(SkCanvas* canvas, SkRect area, const SessionSnapsh
             canvas->restore();
             return;
         }
-        DrawTextBox(canvas,
-                    std::format("This device: {}  |  Port {}  |  Fingerprint {}",
-                                snap.device_name, snap.tcp_port,
-                                ShortFingerprint(snap.self_fingerprint)),
+        DrawTextBox(canvas, std::format("Fingerprint: {}", ShortFingerprint(snap.self_fingerprint)),
                     font_body_, palette_.text_secondary,
                     SkRect::MakeXYWH(area.left() + pad, y, area.width() - 2 * pad, 20.0F));
     } else if (active_inspector_tab_ == InspectorTab::Files) {
@@ -578,8 +571,7 @@ void PigeonApp::DrawInspector(SkCanvas* canvas, SkRect area, const SessionSnapsh
                 y += 19.0F;
             }
         } else {
-            DrawTextBox(canvas, "Select a transfer to inspect its files.", font_small_,
-                        palette_.text_muted,
+            DrawTextBox(canvas, "No transfer selected", font_small_, palette_.text_muted,
                         SkRect::MakeXYWH(area.left() + pad, y, area.width() - 2 * pad, 18.0F));
         }
     } else {
@@ -643,7 +635,7 @@ void PigeonApp::DrawStatusBar(SkCanvas* canvas, SkRect area, const SessionSnapsh
     line.setColor(ToSkColor(palette_.border_subtle));
     canvas->drawLine(area.left(), area.top(), area.right(), area.top(), line);
 
-    const std::string left = std::format("{}  |  Port {}  |  Nearby: {}  |  Transfers: {}",
+    const std::string left = std::format("{}, Port {}, Nearby: {}, Transfers: {}",
                                          snap.device_name, snap.tcp_port, snap.peers.size(),
                                          snap.transfers.size());
     DrawTextBox(canvas, left, font_small_, palette_.text_secondary,

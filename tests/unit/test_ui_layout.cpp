@@ -6,7 +6,7 @@
 #include "ui/layout/toast_codec.hpp"
 #include "ui/layout/ui_state.hpp"
 #include "ui/layout/widget_state.hpp"
-#include "ui/layout/yoga_node.hpp"
+#include "ui/layout/window_layout.hpp"
 
 #include <array>
 #include <filesystem>
@@ -26,28 +26,25 @@ TEST(UiLayoutTest, ThemeContrastMeetsWcagAa) {
     }
 }
 
-TEST(UiLayoutTest, YogaFlexAndTableModel) {
-    pigeon::YogaNode root;
-    root.SetFlexDirection(YGFlexDirectionRow);
-    auto sidebar = std::make_unique<pigeon::YogaNode>();
-    sidebar->SetWidth(200.0F);
-    auto main_pane = std::make_unique<pigeon::YogaNode>();
-    main_pane->SetFlexGrow(1.0F);
-    auto* sb = root.AddChild(std::move(sidebar));
-    auto* mp = root.AddChild(std::move(main_pane));
-    root.Calculate(1000.0F, 600.0F);
+TEST(UiLayoutTest, WindowLayoutAndTableModel) {
+    const auto layout = pigeon::ComputeWindowLayout(1000.0F, 600.0F, true, true, 210.0F);
+    EXPECT_FLOAT_EQ(layout.menubar.h, 24.0F);
+    EXPECT_FLOAT_EQ(layout.toolbar.y, 24.0F);
+    EXPECT_FLOAT_EQ(layout.sidebar.w, 188.0F);
+    EXPECT_FLOAT_EQ(layout.table.x, 188.0F);
+    EXPECT_FLOAT_EQ(layout.table.w, 812.0F);
+    EXPECT_FLOAT_EQ(layout.inspector.h, 210.0F);
+    EXPECT_FLOAT_EQ(layout.statusbar.y, 576.0F);
 
-    EXPECT_FLOAT_EQ(sb->AbsoluteRect().w, 200.0F);
-    EXPECT_FLOAT_EQ(mp->AbsoluteRect().x, 200.0F);
-    EXPECT_FLOAT_EQ(mp->AbsoluteRect().w, 800.0F);
+    const auto hidden = pigeon::ComputeWindowLayout(1000.0F, 600.0F, false, false, 210.0F);
+    EXPECT_FLOAT_EQ(hidden.sidebar.w, 0.0F);
+    EXPECT_FLOAT_EQ(hidden.table.x, 0.0F);
+    EXPECT_FLOAT_EQ(hidden.table.w, 1000.0F);
+    EXPECT_FLOAT_EQ(hidden.inspector.h, 0.0F);
 
     const auto rows = pigeon::ComputeVisibleRows(100U, 28.0F, 56.0F, 140.0F);
     EXPECT_EQ(rows.first, 2U);
     EXPECT_EQ(rows.last_exclusive, 7U);
-
-    const std::array<float, 4> cols{100.0F, 200.0F, 150.0F, 150.0F};
-    EXPECT_EQ(pigeon::HitTestColumnDivider(100.0F, cols), 0U);
-    EXPECT_EQ(pigeon::HitTestColumnHeader(250.0F, cols), 1U);
 }
 
 TEST(UiLayoutTest, UiStateAndIpcRoundTrip) {

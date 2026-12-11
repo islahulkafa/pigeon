@@ -9,13 +9,13 @@ namespace pigeon {
 
 void AddDeviceDialog::Open(SubmitCallback on_submit) {
     on_submit_ = std::move(on_submit);
-    ip_input_.placeholder = "IP address or pigeon:// link";
+    ip_input_.placeholder = "192.168.1.10 or link";
     ip_input_.SetText({});
     ip_input_.Focus(false);
-    port_input_.placeholder = "TCP Port";
+    port_input_.placeholder = "Port";
     port_input_.SetText("47821");
     port_input_.Blur();
-    name_input_.placeholder = "Optional display name";
+    name_input_.placeholder = "Optional";
     name_input_.SetText({});
     name_input_.Blur();
     error_text_.clear();
@@ -37,7 +37,7 @@ TextInputState* AddDeviceDialog::FocusedInput() noexcept {
 
 void AddDeviceDialog::TrySubmit() {
     if (ip_input_.text.empty()) {
-        error_text_ = "Enter an IP address or pigeon:// link";
+        error_text_ = "Enter an address or link";
         return;
     }
     if (ip_input_.text.find("pigeon://") != std::string::npos) {
@@ -60,7 +60,7 @@ void AddDeviceDialog::TrySubmit() {
 
     const unsigned long port = std::strtoul(port_input_.text.c_str(), nullptr, 10);
     if (port == 0UL || port > 65535UL) {
-        error_text_ = "Port must be 1..65535";
+        error_text_ = "Invalid port";
         return;
     }
     if (on_submit_) {
@@ -80,7 +80,7 @@ void AddDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& f
     const UiRect body = ComputeDialogBodyRect(w, h);
     float y = body.y + 4.0F;
 
-    DrawTextBox(canvas, "IP Address or Pigeon Link", font_small, palette.text_secondary,
+    DrawTextBox(canvas, "Address or link", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
     y += 18.0F;
     ip_rect_ = SkRect::MakeXYWH(body.x, y, body.w, DialogMetrics::kInputH);
@@ -94,7 +94,7 @@ void AddDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& f
     DrawTextInput(canvas, port_rect_, port_input_, font_body, palette, show_cursor);
     y += DialogMetrics::kInputH + 10.0F;
 
-    DrawTextBox(canvas, "Display Name (optional)", font_small, palette.text_secondary,
+    DrawTextBox(canvas, "Display name", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
     y += 18.0F;
     name_rect_ = SkRect::MakeXYWH(body.x, y, body.w, DialogMetrics::kInputH);

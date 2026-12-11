@@ -12,6 +12,8 @@
 #include "protocol/message_codec.hpp"
 #include "protocol/secure_channel.hpp"
 #include "transfer/file_sink.hpp"
+#include "transfer/rate_limiter.hpp"
+#include "transfer/resume_store.hpp"
 #include "transfer/transfer_progress.hpp"
 
 namespace pigeon {
@@ -49,12 +51,15 @@ public:
     [[nodiscard]] static Result<ReceiveResult>
     Receive(SecureChannel& channel, const std::filesystem::path& dest_root,
             OfferDecisionCallback on_offer, ProgressCallback on_progress,
-            const std::atomic<bool>& cancel_flag);
+            const std::atomic<bool>& cancel_flag, BandwidthLimiter* limiter = nullptr,
+            TransferResumeContext* resume_ctx = nullptr);
 
     [[nodiscard]] static Result<ReceiveResult>
     ReceiveAfterOffer(SecureChannel& channel, OfferMessage offer,
                       const std::filesystem::path& dest_root, OfferDecisionCallback on_offer,
-                      ProgressCallback on_progress, const std::atomic<bool>& cancel_flag);
+                      ProgressCallback on_progress, const std::atomic<bool>& cancel_flag,
+                      BandwidthLimiter* limiter = nullptr,
+                      TransferResumeContext* resume_ctx = nullptr);
 };
 
 } // namespace pigeon

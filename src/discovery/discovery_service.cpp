@@ -91,11 +91,6 @@ void DiscoveryService::SetDiscoverable(bool enabled) noexcept {
     discoverable_ = enabled;
 }
 
-bool DiscoveryService::IsDiscoverable() const noexcept {
-    std::scoped_lock lock(mu_);
-    return discoverable_;
-}
-
 void DiscoveryService::SetDeviceName(std::string name) {
     std::scoped_lock lock(mu_);
     device_name_ = SanitizeDeviceName(name);

@@ -25,11 +25,10 @@ void AboutDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& font_
     DrawTextBox(canvas, std::format("Pigeon {}", VersionString()), font_header,
                 palette.text_primary,
                 SkRect::MakeXYWH(body.x + 60.0F, body.y + 6.0F, body.w - 60.0F, 24.0F));
-    DrawTextBox(canvas, "Offline LAN file sharing (Noise XX + X25519 + ChaCha20-Poly1305)",
-                font_small, palette.text_secondary,
+    DrawTextBox(canvas, "Local network file transfer", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x + 60.0F, body.y + 32.0F, body.w - 60.0F, 18.0F));
 
-    DrawTextBox(canvas, "Device Identity Fingerprint (SHA-256):", font_small, palette.text_muted,
+    DrawTextBox(canvas, "Fingerprint:", font_small, palette.text_muted,
                 SkRect::MakeXYWH(body.x, body.y + 72.0F, body.w, 18.0F));
     DrawTextBox(canvas, fingerprint_hex_, font_small, palette.text_primary,
                 SkRect::MakeXYWH(body.x, body.y + 92.0F, body.w, 18.0F));
@@ -39,7 +38,7 @@ void AboutDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& font_
     copy_rect_ = ToSkRect(copy_ui);
     close_rect_ = ToSkRect(close_ui);
 
-    DrawToolbarButton(canvas, copy_rect_, copied_ ? "Copied" : "Copy Fingerprint", font_small,
+    DrawToolbarButton(canvas, copy_rect_, copied_ ? "Copied" : "Copy fingerprint", font_small,
                       palette, copy_rect_.contains(mouse_x_, mouse_y_), false, true);
     DrawToolbarButton(canvas, close_rect_, "Close", font_body, palette,
                       close_rect_.contains(mouse_x_, mouse_y_), false, true, true, false);

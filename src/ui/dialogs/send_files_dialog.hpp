@@ -19,7 +19,7 @@ namespace pigeon {
 class SendFilesDialog {
 public:
     using SendCallback =
-        std::function<void(const PeerSnapshot& peer, std::vector<std::filesystem::path> paths)>;
+        std::function<void(std::vector<PeerSnapshot> peers, std::vector<std::filesystem::path> paths)>;
 
     void Open(std::vector<std::filesystem::path> paths, std::vector<PeerSnapshot> peers,
               SendCallback on_send);
@@ -37,13 +37,17 @@ public:
 
 private:
     void ConfirmSend();
+    [[nodiscard]] bool IsPeerChecked(const Fingerprint& fp) const noexcept;
+    void TogglePeerChecked(const Fingerprint& fp);
     [[nodiscard]] std::optional<std::size_t> HitTestRow(float x, float y) const noexcept;
 
     std::vector<std::filesystem::path> paths_;
     std::vector<PeerSnapshot> peers_;
     SendCallback on_send_;
     std::optional<std::size_t> selected_index_;
+    std::vector<Fingerprint> checked_fps_;
     ScrollState scroll_{};
+    SkRect select_all_rect_{};
     SkRect list_rect_{};
     SkRect send_rect_{};
     SkRect cancel_rect_{};

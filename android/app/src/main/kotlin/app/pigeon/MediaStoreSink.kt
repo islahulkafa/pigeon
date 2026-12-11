@@ -26,6 +26,11 @@ data class PendingMediaEntry(
     val resumeKey: String,
 )
 
+data class PartialCacheInfo(
+    val fileCount: Int = 0,
+    val totalBytes: Long = 0L,
+)
+
 object MediaStoreSink {
     fun openReadSources(context: Context, uris: List<Uri>): List<OpenedReadSource> {
         val resolver = context.contentResolver
@@ -233,6 +238,35 @@ object MediaStoreSink {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    fun openSingleWebUploadSink(context: Context, filename: String): PendingMediaEntry? {
+        val resolver = context.contentResolver
+        val cleanName = filename.replace('\\', '/').substringAfterLast('/').ifBlank { "upload.bin" }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Pigeon")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "rw") }.getOrNull()
+            ?: runCatching { resolver.openFileDescriptor(uri, "w") }.getOrNull()
+        if (pfd == null) {
+            runCatching { resolver.delete(uri, null, null) }
+            return null
+        }
+        return PendingMediaEntry(uri, pfd.detachFd(), uri.toString(), "")
+    }
+
+    fun commitSingleEntry(context: Context, entry: PendingMediaEntry) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+        runCatching { context.contentResolver.update(entry.uri, values, null, null) }
+    }
+
+    fun abortSingleEntry(context: Context, entry: PendingMediaEntry) {
+        runCatching { context.contentResolver.delete(entry.uri, null, null) }
+    }
+
     fun pruneStaleResumeEntries(context: Context, maxAgeMs: Long = RESUME_MAX_AGE_MS) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val cutoff = System.currentTimeMillis() - maxAgeMs
@@ -256,6 +290,44 @@ object MediaStoreSink {
             if (staleKeys.isNotEmpty()) {
                 saveIndexLocked(context, index)
             }
+        }
+    }
+
+    fun inspectPartialCache(context: Context): PartialCacheInfo {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PartialCacheInfo()
+        synchronized(indexLock) {
+            val index = loadIndexLocked(context)
+            var count = 0
+            var totalBytes = 0L
+            val keys = index.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val uriStr = index.optJSONObject(key)?.optString("uri").orEmpty()
+                if (uriStr.isEmpty()) continue
+                val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+                runCatching {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        count++
+                        totalBytes += pfd.statSize.coerceAtLeast(0L)
+                    }
+                }
+            }
+            return PartialCacheInfo(fileCount = count, totalBytes = totalBytes)
+        }
+    }
+
+    fun clearPartialCache(context: Context) {
+        synchronized(indexLock) {
+            val index = loadIndexLocked(context)
+            val keys = index.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val uriStr = index.optJSONObject(key)?.optString("uri").orEmpty()
+                if (uriStr.isNotEmpty()) {
+                    runCatching { context.contentResolver.delete(Uri.parse(uriStr), null, null) }
+                }
+            }
+            saveIndexLocked(context, JSONObject())
         }
     }
 

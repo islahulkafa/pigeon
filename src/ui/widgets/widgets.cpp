@@ -13,8 +13,26 @@ namespace pigeon {
 namespace {
 
 [[nodiscard]] float BaselineY(const SkFont& font, SkRect rect) noexcept {
+    struct CachedMetrics {
+        SkTypeface* typeface{nullptr};
+        SkScalar size{0.0F};
+        float ascent{0.0F};
+        float descent{0.0F};
+    };
+    static thread_local std::array<CachedMetrics, 4> cache{};
+    static thread_local std::size_t next_slot{0};
+    SkTypeface* tf = font.getTypeface();
+    const SkScalar sz = font.getSize();
+    for (const auto& c : cache) {
+        if (c.typeface == tf && c.size == sz) {
+            const float text_h = c.descent - c.ascent;
+            return rect.y() + (rect.height() - text_h) * 0.5F - c.ascent;
+        }
+    }
     SkFontMetrics metrics{};
     font.getMetrics(&metrics);
+    cache[next_slot] = CachedMetrics{tf, sz, metrics.fAscent, metrics.fDescent};
+    next_slot = (next_slot + 1U) % cache.size();
     const float text_h = metrics.fDescent - metrics.fAscent;
     return rect.y() + (rect.height() - text_h) * 0.5F - metrics.fAscent;
 }
@@ -62,16 +80,23 @@ void DrawTextBox(SkCanvas* canvas, std::string_view text, const SkFont& font, Co
     if (canvas == nullptr || text.empty() || rect.width() <= 1.0F) {
         return;
     }
-    std::string shown = ellipsize ? EllipsizeText(text, font, rect.width()) : std::string(text);
+    std::string ellipsized;
+    std::string_view shown = text;
+    if (ellipsize) {
+        ellipsized = EllipsizeText(text, font, rect.width());
+        shown = ellipsized;
+    }
     if (shown.empty()) {
         return;
     }
-    const float w = font.measureText(shown.data(), shown.size(), SkTextEncoding::kUTF8);
     float x = rect.x();
-    if (align == TextAlign::Center) {
-        x = rect.x() + std::max(0.0F, (rect.width() - w) * 0.5F);
-    } else if (align == TextAlign::Right) {
-        x = rect.right() - w;
+    if (align != TextAlign::Left) {
+        const float w = font.measureText(shown.data(), shown.size(), SkTextEncoding::kUTF8);
+        if (align == TextAlign::Center) {
+            x = rect.x() + std::max(0.0F, (rect.width() - w) * 0.5F);
+        } else {
+            x = rect.right() - w;
+        }
     }
     SkPaint paint;
     paint.setAntiAlias(true);
@@ -642,7 +667,7 @@ void DrawContextMenu(SkCanvas* canvas, SkRect menu_rect, std::span<const Context
                 SkRect::MakeXYWH(item.rect.left() + 8.0F, item.rect.top(),
                                  item.rect.width() - 16.0F, item.rect.height());
             DrawCheckbox(canvas, check_rect, item.checked, item.label, font, palette,
-                         item.check_anim.current);
+                         item.checked ? 1.0F : 0.0F);
             continue;
         }
 

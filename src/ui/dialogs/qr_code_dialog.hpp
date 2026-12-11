@@ -2,9 +2,9 @@
 
 #include "core/device_info.hpp"
 #include "platform/network_interface.hpp"
-#include "trust/qr_code.hpp"
 #include "ui/layout/theme.hpp"
 #include "ui/layout/widget_state.hpp"
+#include "ui/widgets/qr_widget.hpp"
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
@@ -44,7 +44,7 @@ private:
     Fingerprint self_fp_{};
     std::string device_name_;
     std::string current_uri_;
-    QrCode qr_{};
+    CachedQrCode qr_{};
     DropdownState iface_dropdown_;
 
     SkRect iface_rect_{};

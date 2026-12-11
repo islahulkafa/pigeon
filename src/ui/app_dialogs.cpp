@@ -25,11 +25,12 @@ bool PigeonApp::EnsureSecondaryHost(SecondaryHost& host, const std::wstring& tit
     }
     host.window.SetDarkTitleBar(dark_theme_);
     if (!host.backend.Initialize(host.window.Hwnd(), host.window.ClientWidth(),
-                                 host.window.ClientHeight())) {
+                                 host.window.ClientHeight(), backend_.SharedContext())) {
         host.window.Destroy();
         return false;
     }
     host.active = true;
+    UpdateCursorBlinkTimer();
     host.window.RequestRedraw();
     return true;
 }
@@ -39,6 +40,7 @@ void PigeonApp::CloseSecondaryHost(SecondaryHost& host) noexcept {
         return;
     }
     host.active = false;
+    UpdateCursorBlinkTimer();
     host.backend.Shutdown();
     host.window.Destroy();
 }
@@ -325,6 +327,77 @@ void PigeonApp::OpenQrCodeWindow() {
     EnsureSecondaryHost(qr_host_, L"My QR Code", 360, 440, std::move(cb), false);
 }
 
+void PigeonApp::OpenWebShareWindow() {
+    const auto ifaces = EnumerateNetworkInterfaces();
+    const std::string name = snapshot_ ? snapshot_->device_name : settings_.device_name;
+    web_share_dialog_.Open(
+        ifaces, name, settings_.download_dir, settings_.data_dir,
+        [this](std::string_view url) {
+            Win32Window::SetClipboardText(web_share_host_.window.Hwnd(), url);
+        },
+        [this]() { return Win32Window::OpenFilesDialog(web_share_host_.window.Hwnd()); },
+        [this]() {
+            return Win32Window::BrowseFolderDialog(web_share_host_.window.Hwnd(),
+                                                   L"Select Folder to Share");
+        },
+        [this]() { window_.PostWake(); }, session_.SendLimiter(), session_.ReceiveLimiter());
+
+    Win32Callbacks cb{};
+    cb.on_resize = [this](int w, int h, bool min) {
+        if (!min && w > 0 && h > 0) {
+            web_share_host_.backend.Resize(w, h);
+            web_share_host_.window.RequestRedraw();
+        }
+    };
+    cb.on_paint = [this]() {
+        if (!web_share_host_.active || !web_share_host_.backend.IsReady()) {
+            return;
+        }
+        SkCanvas* c = web_share_host_.backend.BeginFrame();
+        if (c == nullptr) {
+            return;
+        }
+        const float dpi = std::max(1.0F, web_share_host_.window.DpiScale());
+        c->save();
+        c->scale(dpi, dpi);
+        web_share_dialog_.Render(c, static_cast<float>(web_share_host_.backend.Width()) / dpi,
+                                 static_cast<float>(web_share_host_.backend.Height()) / dpi,
+                                 font_body_, font_small_, font_header_, palette_);
+        c->restore();
+        web_share_host_.backend.EndFrame();
+    };
+    cb.on_mouse_move = [this](float x, float y) {
+        const float dpi = std::max(1.0F, web_share_host_.window.DpiScale());
+        web_share_dialog_.OnMouseMove(x / dpi, y / dpi);
+        web_share_host_.window.RequestRedraw();
+    };
+    cb.on_mouse_button = [this](MouseButton, bool down, float x, float y, bool, bool) {
+        const float dpi = std::max(1.0F, web_share_host_.window.DpiScale());
+        web_share_dialog_.OnMouseButton(down, x / dpi, y / dpi);
+        if (web_share_dialog_.ShouldClose()) {
+            CloseSecondaryHost(web_share_host_);
+        } else {
+            web_share_host_.window.RequestRedraw();
+        }
+    };
+    cb.on_key = [this](std::uint32_t vk, bool down, bool, bool, bool) {
+        if (web_share_dialog_.OnKey(vk, down)) {
+            if (web_share_dialog_.ShouldClose()) {
+                CloseSecondaryHost(web_share_host_);
+            } else {
+                web_share_host_.window.RequestRedraw();
+            }
+        }
+    };
+    cb.on_destroyed = [this]() {
+        web_share_dialog_.Close();
+        web_share_host_.active = false;
+        web_share_host_.backend.Shutdown();
+    };
+
+    EnsureSecondaryHost(web_share_host_, L"Web Share", 420, 616, std::move(cb), false);
+}
+
 void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
     if (paths.empty()) {
         return;
@@ -339,9 +412,8 @@ void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
     std::vector<PeerSnapshot> peers = snapshot_ ? snapshot_->peers : std::vector<PeerSnapshot>{};
     send_files_dialog_.Open(
         std::move(paths), std::move(peers),
-        [this](const PeerSnapshot& peer, std::vector<std::filesystem::path> out_paths) {
-            (void)session_.SendFiles(peer.endpoint, peer.fingerprint, peer.device_name,
-                                     std::move(out_paths));
+        [this](std::vector<PeerSnapshot> target_peers, std::vector<std::filesystem::path> out_paths) {
+            (void)session_.SendFilesToPeers(target_peers, out_paths);
         });
 
     Win32Callbacks cb{};
@@ -407,6 +479,7 @@ void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
 void PigeonApp::OpenSettingsWindow() {
     settings_dialog_.Open(
         settings_, IsStartWithWindowsEnabled(), IsExplorerContextMenuEnabled(),
+        session_.PartialCacheStatsNow(),
         [this](SessionSettings updated, bool start_with_windows, bool explorer_menu) {
             settings_ = updated;
             ApplyThemeMode(settings_.theme_mode);
@@ -418,7 +491,8 @@ void PigeonApp::OpenSettingsWindow() {
         [this]() {
             return Win32Window::BrowseFolderDialog(settings_host_.window.Hwnd(),
                                                    L"Select Download Folder");
-        });
+        },
+        [this]() { return session_.ClearPartialCache(); });
 
     Win32Callbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
@@ -475,7 +549,7 @@ void PigeonApp::OpenSettingsWindow() {
         settings_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(settings_host_, L"Pigeon Settings", 460, 388, std::move(cb), false);
+    EnsureSecondaryHost(settings_host_, L"Pigeon Settings", 460, 532, std::move(cb), false);
 }
 
 void PigeonApp::OpenAboutWindow() {
@@ -538,23 +612,20 @@ void PigeonApp::OpenAboutWindow() {
 }
 
 void PigeonApp::TriggerSendText(std::optional<std::size_t> peer_idx) {
-    if (!snapshot_) {
+    const auto targets = ResolveTargetPeers(peer_idx);
+    if (targets.empty()) {
         return;
     }
-    const auto peers = FilteredPeers(*snapshot_);
-    const auto idx = peer_idx.has_value() ? peer_idx : selected_row_;
-    if (!idx.has_value() || *idx >= peers.size()) {
-        return;
-    }
-    const PeerSnapshot target_peer = *peers[*idx];
+    const std::string target_label =
+        targets.size() == 1U ? targets.front().device_name
+                             : std::format("{} devices", targets.size());
     const std::string initial_clip = Win32Window::GetClipboardText(window_.Hwnd());
 
     send_text_dialog_.Open(
-        target_peer.device_name, initial_clip,
+        target_label, initial_clip,
         [this]() { return Win32Window::GetClipboardText(send_text_host_.window.Hwnd()); },
-        [this, target_peer](std::string text) {
-            (void)session_.SendText(target_peer.endpoint, target_peer.fingerprint,
-                                    target_peer.device_name, std::move(text));
+        [this, targets](std::string text) {
+            (void)session_.SendTextToPeers(targets, text);
         });
 
     Win32Callbacks cb{};
@@ -612,48 +683,46 @@ void PigeonApp::TriggerSendText(std::optional<std::size_t> peer_idx) {
         send_text_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(send_text_host_, L"Send Text / Clipboard", 440, 220, std::move(cb), false);
+    EnsureSecondaryHost(send_text_host_, L"Send Text", 440, 220, std::move(cb), false);
 }
 
-void PigeonApp::TriggerOpenSelectedFile() {
-    if (!snapshot_ || !selected_row_.has_value()) {
-        return;
+namespace {
+[[nodiscard]] std::optional<std::filesystem::path> SelectedFilePath(
+    const SessionSnapshot* snap, bool is_transfers, bool is_history,
+    std::optional<std::size_t> row) {
+    if (snap == nullptr || !row.has_value()) {
+        return std::nullopt;
     }
-    if (active_section_ == SidebarSection::Transfers &&
-        *selected_row_ < snapshot_->transfers.size()) {
-        const auto& tx = snapshot_->transfers[*selected_row_];
+    if (is_transfers && *row < snap->transfers.size()) {
+        const auto& tx = snap->transfers[*row];
         if (!tx.saved_paths.empty()) {
-            Win32Window::OpenFileDefault(window_.Hwnd(), tx.saved_paths.front());
+            return tx.saved_paths.front();
         }
-    } else if (active_section_ == SidebarSection::History &&
-               *selected_row_ < snapshot_->history.size()) {
-        const auto& h = snapshot_->history[*selected_row_];
+    } else if (is_history && *row < snap->history.size()) {
+        const auto& h = snap->history[*row];
         if (!h.primary_path.empty()) {
-            Win32Window::OpenFileDefault(
-                window_.Hwnd(),
-                std::filesystem::path(std::u8string(h.primary_path.begin(), h.primary_path.end())));
+            return Utf8ToPath(h.primary_path);
         }
+    }
+    return std::nullopt;
+}
+} // namespace
+
+void PigeonApp::TriggerOpenSelectedFile() {
+    if (const auto path = SelectedFilePath(
+            snapshot_.get(), active_section_ == SidebarSection::Transfers,
+            active_section_ == SidebarSection::History, selected_row_);
+        path.has_value()) {
+        Win32Window::OpenFileDefault(window_.Hwnd(), *path);
     }
 }
 
 void PigeonApp::TriggerRevealSelectedFile() {
-    if (!snapshot_ || !selected_row_.has_value()) {
-        return;
-    }
-    if (active_section_ == SidebarSection::Transfers &&
-        *selected_row_ < snapshot_->transfers.size()) {
-        const auto& tx = snapshot_->transfers[*selected_row_];
-        if (!tx.saved_paths.empty()) {
-            Win32Window::RevealInExplorer(window_.Hwnd(), tx.saved_paths.front());
-        }
-    } else if (active_section_ == SidebarSection::History &&
-               *selected_row_ < snapshot_->history.size()) {
-        const auto& h = snapshot_->history[*selected_row_];
-        if (!h.primary_path.empty()) {
-            Win32Window::RevealInExplorer(
-                window_.Hwnd(),
-                std::filesystem::path(std::u8string(h.primary_path.begin(), h.primary_path.end())));
-        }
+    if (const auto path = SelectedFilePath(
+            snapshot_.get(), active_section_ == SidebarSection::Transfers,
+            active_section_ == SidebarSection::History, selected_row_);
+        path.has_value()) {
+        Win32Window::RevealInExplorer(window_.Hwnd(), *path);
     }
 }
 

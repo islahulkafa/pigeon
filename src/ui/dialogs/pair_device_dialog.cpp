@@ -23,7 +23,7 @@ void PairDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& 
     const UiRect body = ComputeDialogBodyRect(w, h);
     DrawTextBox(canvas, std::format("Pair with {}", req_.peer_name), font_header,
                 palette.text_primary, SkRect::MakeXYWH(body.x, body.y, body.w, 24.0F));
-    DrawTextBox(canvas, "Verify this 6-digit code matches the other device:", font_body,
+    DrawTextBox(canvas, "Compare this code with the other device", font_body,
                 palette.text_secondary, SkRect::MakeXYWH(body.x, body.y + 30.0F, body.w, 20.0F));
 
     const SkRect code_box = SkRect::MakeXYWH(body.x + 24.0F, body.y + 62.0F, body.w - 48.0F, 54.0F);
@@ -43,7 +43,7 @@ void PairDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& 
     big_font.setSize(28.0F);
     DrawTextBox(canvas, spaced, big_font, palette.text_primary, code_box, TextAlign::Center, false);
 
-    DrawTextBox(canvas, std::format("Peer fingerprint: {}", ShortFingerprint(req_.peer_fingerprint)),
+    DrawTextBox(canvas, std::format("Fingerprint: {}", ShortFingerprint(req_.peer_fingerprint)),
                 font_small, palette.text_muted,
                 SkRect::MakeXYWH(body.x, body.y + 126.0F, body.w, 18.0F), TextAlign::Center);
 
@@ -52,7 +52,7 @@ void PairDeviceDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& 
     confirm_rect_ = ToSkRect(primary_ui);
     cancel_rect_ = ToSkRect(cancel_ui);
 
-    DrawToolbarButton(canvas, confirm_rect_, "Confirm Match", font_body, palette,
+    DrawToolbarButton(canvas, confirm_rect_, "Confirm match", font_body, palette,
                       confirm_rect_.contains(mouse_x_, mouse_y_), false, true, true, false);
     DrawToolbarButton(canvas, cancel_rect_, "Cancel", font_body, palette,
                       cancel_rect_.contains(mouse_x_, mouse_y_), false, true, false, false);

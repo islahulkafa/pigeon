@@ -9,6 +9,14 @@ namespace pigeon {
 
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
+struct Sha256State {
+    std::array<std::uint32_t, 8> state{};
+    std::array<std::uint8_t, 64U> buffer{};
+    std::uint8_t buffer_len{0};
+    std::uint64_t total_bytes{0};
+    [[nodiscard]] bool operator==(const Sha256State&) const = default;
+};
+
 class Sha256 {
 public:
     static constexpr std::size_t kBlockSize = 64U;
@@ -19,6 +27,9 @@ public:
     void Update(std::span<const std::uint8_t> data) noexcept;
     void Update(std::span<const std::byte> data) noexcept;
     [[nodiscard]] Sha256Digest Finalize() noexcept;
+    [[nodiscard]] Sha256State SaveState() const noexcept;
+    [[nodiscard]] bool RestoreState(const Sha256State& saved) noexcept;
+    [[nodiscard]] Sha256Digest CurrentDigest() const noexcept;
 
 private:
     void ProcessBlock(const std::uint8_t* block) noexcept;

@@ -228,14 +228,21 @@ Result<void> SecureChannel::ReceiveInto(std::vector<std::uint8_t>& plaintext_out
         return std::unexpected(res.error());
     }
     const std::size_t len = (static_cast<std::size_t>(hdr[0]) << 8U) | hdr[1];
-    rx_frame_buf_.resize(len);
-    if (len > 0U) {
+    std::span<const std::uint8_t> frame_span;
+    if (len == 0U) {
+        frame_span = {};
+    } else if (rx_stream_end_ - rx_stream_pos_ >= len) {
+        frame_span = std::span<const std::uint8_t>(rx_stream_buf_.data() + rx_stream_pos_, len);
+        rx_stream_pos_ += len;
+    } else {
+        rx_frame_buf_.resize(len);
         if (auto res = ReadBufferedExact(rx_frame_buf_); !res) {
             Close();
             return std::unexpected(res.error());
         }
+        frame_span = rx_frame_buf_;
     }
-    if (auto dec = state_.recv_cipher.DecryptWithAdInto({}, rx_frame_buf_, plaintext_out); !dec) {
+    if (auto dec = state_.recv_cipher.DecryptWithAdInto({}, frame_span, plaintext_out); !dec) {
         Close();
         return std::unexpected(dec.error());
     }

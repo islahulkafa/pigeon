@@ -58,6 +58,5 @@ struct Endpoint {
 };
 
 void EnsureSocketRuntime();
-[[nodiscard]] Result<std::vector<Endpoint>> ResolveHost(std::string_view host, std::uint16_t port);
 
 } // namespace pigeon

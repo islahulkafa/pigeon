@@ -1,13 +1,4 @@
 if(NOT ANDROID)
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yoga/yoga/CMakeLists.txt")
-        message(FATAL_ERROR "Missing third_party/yoga submodule. Run: git submodule update --init --recursive")
-    endif()
-
-    set(BUILD_TESTING_SAVED ${BUILD_TESTING})
-    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    add_subdirectory(third_party/yoga/yoga EXCLUDE_FROM_ALL SYSTEM)
-    set(BUILD_TESTING ${BUILD_TESTING_SAVED} CACHE BOOL "" FORCE)
-
     if(BUILD_TESTING)
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/googletest/CMakeLists.txt")
             message(FATAL_ERROR "Missing third_party/googletest submodule. Run: git submodule update --init --recursive")

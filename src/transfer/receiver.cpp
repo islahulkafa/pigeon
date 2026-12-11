@@ -65,6 +65,37 @@ void SendControlBestEffort(SecureChannel& channel, const ProtocolMessage& msg) n
     return channel.Send(*encoded);
 }
 
+void SaveRecvCheckpoint(TransferResumeContext* resume_ctx, bool use_custom_sinks,
+                        const std::filesystem::path& dest_root, std::string_view rkey,
+                        std::uint64_t offset, const Sha256& hasher) {
+    if (offset == 0U) {
+        return;
+    }
+    const PartialCheckpoint ckpt{
+        .offset = offset,
+        .midstate = hasher.SaveState(),
+        .prefix_sha256 = hasher.CurrentDigest(),
+    };
+    if (!use_custom_sinks) {
+        if (!dest_root.empty()) {
+            (void)SavePartialCheckpoint(dest_root, rkey, ckpt);
+        }
+    } else if (resume_ctx != nullptr && resume_ctx->recv_checkpoint_store != nullptr) {
+        resume_ctx->recv_checkpoint_store->Put(std::string(rkey), ckpt);
+    }
+}
+
+void RemoveRecvCheckpoint(TransferResumeContext* resume_ctx, bool use_custom_sinks,
+                          const std::filesystem::path& dest_root, std::string_view rkey) {
+    if (!use_custom_sinks) {
+        if (!dest_root.empty()) {
+            RemovePartialCheckpoint(dest_root, rkey);
+        }
+    } else if (resume_ctx != nullptr && resume_ctx->recv_checkpoint_store != nullptr) {
+        resume_ctx->recv_checkpoint_store->Remove(rkey);
+    }
+}
+
 } // namespace
 
 Result<ProtocolMessage> TransferReceiver::ReceiveNextMessage(SecureChannel& channel) {
@@ -75,7 +106,9 @@ Result<ReceiveResult> TransferReceiver::Receive(SecureChannel& channel,
                                                 const std::filesystem::path& dest_root,
                                                 OfferDecisionCallback on_offer,
                                                 ProgressCallback on_progress,
-                                                const std::atomic<bool>& cancel_flag) {
+                                                const std::atomic<bool>& cancel_flag,
+                                                BandwidthLimiter* limiter,
+                                                TransferResumeContext* resume_ctx) {
     auto first_msg = ReceiveDecodedMessage(channel);
     if (!first_msg) {
         return std::unexpected(first_msg.error());
@@ -85,7 +118,7 @@ Result<ReceiveResult> TransferReceiver::Receive(SecureChannel& channel,
         return MakeError(ErrorCode::ProtocolError, "Expected Offer as first transfer message");
     }
     return ReceiveAfterOffer(channel, std::move(*offer), dest_root, std::move(on_offer),
-                             std::move(on_progress), cancel_flag);
+                             std::move(on_progress), cancel_flag, limiter, resume_ctx);
 }
 
 Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel,
@@ -93,7 +126,9 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                                                           const std::filesystem::path& dest_root,
                                                           OfferDecisionCallback on_offer,
                                                           ProgressCallback on_progress,
-                                                          const std::atomic<bool>& cancel_flag) {
+                                                          const std::atomic<bool>& cancel_flag,
+                                                          BandwidthLimiter* limiter,
+                                                          TransferResumeContext* resume_ctx) {
     OfferMessage* offer = &offer_msg;
     if (offer->manifest.entries.empty()) {
         SendControlBestEffort(channel, DeclineMessage{.reason = "Empty offer rejected"});
@@ -149,10 +184,17 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
 
     std::vector<std::unique_ptr<FileSink>> sinks;
     sinks.reserve(file_count);
+    std::vector<std::string> resume_keys(file_count);
+    std::vector<std::filesystem::path> file_sanitized_paths(file_count);
+    std::vector<std::filesystem::path> file_saved_paths(file_count);
+    std::vector<std::optional<CompletedResumeEntry>> completed_entries(file_count);
+    std::vector<std::uint64_t> file_written_offsets(file_count, 0U);
+    std::vector<std::uint64_t> file_bytes_since_ckpt(file_count, 0U);
+    std::vector<bool> file_committed(file_count, false);
     std::vector<Sha256> per_file_hasher(file_count);
     AcceptMessage accept_msg;
     constexpr std::size_t kIoBlockBytes = 1024U * 1024U;
-    std::vector<std::byte> prefix_buf(kIoBlockBytes);
+    std::vector<std::byte> prefix_buf;
 
     std::size_t open_file_idx = 0;
     for (std::size_t entry_i = 0; entry_i < offer->manifest.entries.size(); ++entry_i) {
@@ -160,12 +202,35 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
         if (entry.is_dir) {
             continue;
         }
+        const std::string rkey =
+            ComputeResumeKeyHex(channel.RemoteFingerprint(), entry.relative_path, entry.size);
+        resume_keys[open_file_idx] = rkey;
+        file_sanitized_paths[open_file_idx] = sanitized_paths.at(entry_i);
+
+        if (resume_ctx != nullptr && resume_ctx->completed_store != nullptr) {
+            if (auto comp = resume_ctx->completed_store->LookupValid(
+                    rkey, entry.size, !use_custom_sinks);
+                comp.has_value()) {
+                completed_entries[open_file_idx] = *comp;
+                accept_msg.resume_hints.push_back(ResumeHint{
+                    .file_index = static_cast<std::uint32_t>(open_file_idx),
+                    .offset = entry.size,
+                    .prefix_sha256 = comp->full_sha256,
+                });
+                if (use_custom_sinks) {
+                    sinks.push_back(std::move(decision.custom_sinks.at(open_file_idx)));
+                } else {
+                    sinks.push_back(nullptr);
+                }
+                ++open_file_idx;
+                continue;
+            }
+        }
+
         std::unique_ptr<FileSink> sink;
         if (use_custom_sinks) {
             sink = std::move(decision.custom_sinks.at(open_file_idx));
         } else {
-            const std::string rkey = ComputeResumeKeyHex(
-                channel.RemoteFingerprint(), entry.relative_path, entry.size);
             auto created =
                 PathFileSink::OpenOrCreateResumable(dest_root, sanitized_paths.at(entry_i), rkey);
             if (!created) {
@@ -177,30 +242,60 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
 
         const std::uint64_t existing = sink->ExistingSize();
         if (existing > 0U && existing < entry.size) {
-            std::uint64_t hashed = 0;
-            bool ok = true;
-            while (hashed < existing) {
-                const std::uint64_t rem = existing - hashed;
-                const std::size_t take =
-                    rem < prefix_buf.size() ? static_cast<std::size_t>(rem) : prefix_buf.size();
-                auto got = sink->ReadPrefix(hashed, std::span<std::byte>(prefix_buf.data(), take));
-                if (!got || *got == 0U) {
-                    ok = false;
-                    break;
-                }
-                per_file_hasher[open_file_idx].Update(std::span<const std::uint8_t>(
-                    reinterpret_cast<const std::uint8_t*>(prefix_buf.data()), *got));
-                hashed += *got;
+            std::optional<PartialCheckpoint> ckpt;
+            if (!use_custom_sinks) {
+                ckpt = LoadPartialCheckpoint(dest_root, rkey);
+            } else if (resume_ctx != nullptr && resume_ctx->recv_checkpoint_store != nullptr) {
+                ckpt = resume_ctx->recv_checkpoint_store->Get(rkey);
             }
-            if (ok && hashed == existing) {
-                Sha256 copy = per_file_hasher[open_file_idx];
-                accept_msg.resume_hints.push_back(ResumeHint{
-                    .file_index = static_cast<std::uint32_t>(open_file_idx),
-                    .offset = existing,
-                    .prefix_sha256 = copy.Finalize(),
-                });
-            } else {
+
+            bool restored_from_ckpt = false;
+            if (ckpt.has_value() && ckpt->offset > 0U && ckpt->offset <= existing) {
+                bool truncated_ok = true;
+                if (ckpt->offset < existing) {
+                    truncated_ok = sink->TruncateTo(ckpt->offset).has_value();
+                }
+                if (truncated_ok && per_file_hasher[open_file_idx].RestoreState(ckpt->midstate)) {
+                    file_written_offsets[open_file_idx] = ckpt->offset;
+                    accept_msg.resume_hints.push_back(ResumeHint{
+                        .file_index = static_cast<std::uint32_t>(open_file_idx),
+                        .offset = ckpt->offset,
+                        .prefix_sha256 = ckpt->prefix_sha256,
+                    });
+                    restored_from_ckpt = true;
+                }
+            }
+
+            if (!restored_from_ckpt) {
+                if (prefix_buf.empty()) {
+                    prefix_buf.resize(kIoBlockBytes);
+                }
                 per_file_hasher[open_file_idx] = Sha256{};
+                std::uint64_t hashed = 0;
+                bool ok = true;
+                while (hashed < existing) {
+                    const std::uint64_t rem = existing - hashed;
+                    const std::size_t take =
+                        rem < prefix_buf.size() ? static_cast<std::size_t>(rem) : prefix_buf.size();
+                    auto got = sink->ReadPrefix(hashed, std::span<std::byte>(prefix_buf.data(), take));
+                    if (!got || *got == 0U) {
+                        ok = false;
+                        break;
+                    }
+                    per_file_hasher[open_file_idx].Update(std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(prefix_buf.data()), *got));
+                    hashed += *got;
+                }
+                if (ok && hashed == existing) {
+                    file_written_offsets[open_file_idx] = existing;
+                    accept_msg.resume_hints.push_back(ResumeHint{
+                        .file_index = static_cast<std::uint32_t>(open_file_idx),
+                        .offset = existing,
+                        .prefix_sha256 = per_file_hasher[open_file_idx].CurrentDigest(),
+                    });
+                } else {
+                    per_file_hasher[open_file_idx] = Sha256{};
+                }
             }
         }
         sinks.push_back(std::move(sink));
@@ -214,6 +309,10 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
     auto preserve_remaining = [&](std::size_t from_idx) {
         for (std::size_t k = from_idx; k < sinks.size(); ++k) {
             if (sinks[k]) {
+                if (!file_committed[k] && file_written_offsets[k] > 0U) {
+                    SaveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root, resume_keys[k],
+                                       file_written_offsets[k], per_file_hasher[k]);
+                }
                 sinks[k]->PreserveForResume();
             }
         }
@@ -221,6 +320,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
     auto abort_remaining = [&](std::size_t from_idx) {
         for (std::size_t k = from_idx; k < sinks.size(); ++k) {
             if (sinks[k]) {
+                RemoveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root, resume_keys[k]);
                 sinks[k]->Abort();
             }
         }
@@ -252,7 +352,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
         BoundedQueue<RecvWorkItem> work_q(kPipelineSlots);
         for (std::size_t i = 0; i < kPipelineSlots; ++i) {
             std::vector<std::uint8_t> buf;
-            buf.reserve(kIoBlockBytes);
+            buf.reserve(kIoBlockBytes + kMaxFileChunkBytes);
             (void)free_q.Push(std::move(buf));
         }
 
@@ -263,12 +363,26 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                 auto& sink = sinks[item.file_idx];
                 auto& hasher = per_file_hasher[item.file_idx];
                 if (item.kind == RecvWorkItem::Kind::StartFresh) {
+                    if (!sink) {
+                        auto created = PathFileSink::OpenOrCreateResumable(
+                            dest_root, file_sanitized_paths[item.file_idx],
+                            resume_keys[item.file_idx]);
+                        if (!created) {
+                            writer_err = created.error();
+                            free_q.Abort();
+                            work_q.Abort();
+                            return;
+                        }
+                        sink = std::move(*created);
+                    }
                     if (auto sr = sink->SetWriteOffset(0U); !sr) {
                         writer_err = sr.error();
                         free_q.Abort();
                         work_q.Abort();
                         return;
                     }
+                    file_written_offsets[item.file_idx] = 0U;
+                    file_bytes_since_ckpt[item.file_idx] = 0U;
                     hasher = Sha256{};
                 } else if (item.kind == RecvWorkItem::Kind::Resume) {
                     if (auto sr = sink->SetWriteOffset(item.offset); !sr) {
@@ -277,6 +391,8 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                         work_q.Abort();
                         return;
                     }
+                    file_written_offsets[item.file_idx] = item.offset;
+                    file_bytes_since_ckpt[item.file_idx] = 0U;
                 } else if (item.kind == RecvWorkItem::Kind::WriteData) {
                     hasher.Update(item.data);
                     const auto raw = std::as_bytes(std::span<const std::uint8_t>(item.data));
@@ -285,6 +401,14 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                         free_q.Abort();
                         work_q.Abort();
                         return;
+                    }
+                    file_written_offsets[item.file_idx] += item.data.size();
+                    file_bytes_since_ckpt[item.file_idx] += item.data.size();
+                    if (file_bytes_since_ckpt[item.file_idx] >= kCheckpointIntervalBytes) {
+                        SaveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root,
+                                           resume_keys[item.file_idx],
+                                           file_written_offsets[item.file_idx], hasher);
+                        file_bytes_since_ckpt[item.file_idx] = 0U;
                     }
                     item.data.clear();
                     (void)free_q.Push(std::move(item.data));
@@ -304,7 +428,15 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                         work_q.Abort();
                         return;
                     }
-                    result.saved_paths.push_back(std::move(*committed_path));
+                    file_committed[item.file_idx] = true;
+                    RemoveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root,
+                                         resume_keys[item.file_idx]);
+                    if (resume_ctx != nullptr && resume_ctx->completed_store != nullptr) {
+                        resume_ctx->completed_store->Record(resume_keys[item.file_idx],
+                                                            *committed_path, item.offset,
+                                                            computed);
+                    }
+                    file_saved_paths[item.file_idx] = std::move(*committed_path);
                 }
             }
         });
@@ -332,6 +464,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
             auto& sink = sinks[file_idx];
             std::uint64_t file_bytes = 0;
             bool file_started = false;
+            bool file_skipped_completed = false;
             std::vector<std::uint8_t> write_buf;
 
             auto flush_cur_buf = [&]() -> bool {
@@ -427,6 +560,10 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                     bytes_received += data_span.size();
                     speed_est.AddBytes(data_span.size());
 
+                    if (limiter != nullptr) {
+                        limiter->Throttle(data_span.size(), cancel_flag);
+                    }
+
                     if (on_progress) {
                         const std::uint64_t remaining =
                             total_bytes > bytes_received ? (total_bytes - bytes_received) : 0U;
@@ -466,9 +603,42 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
 
                 if (const auto* res_msg = std::get_if<FileResumeMessage>(&*msg)) {
                     if (file_started || res_msg->file_index != file_idx ||
-                        res_msg->start_offset == 0U ||
-                        res_msg->start_offset != sink->ExistingSize() ||
-                        res_msg->start_offset >= entry.size) {
+                        res_msg->start_offset == 0U || res_msg->start_offset > entry.size) {
+                        abort_pipeline();
+                        abort_remaining(0U);
+                        return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
+                    }
+                    if (res_msg->start_offset == entry.size) {
+                        if (!completed_entries[file_idx].has_value()) {
+                            abort_pipeline();
+                            abort_remaining(0U);
+                            return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
+                        }
+                        if (sink) {
+                            sink->Abort();
+                            sink.reset();
+                        }
+                        file_skipped_completed = true;
+                        file_committed[file_idx] = true;
+                        file_bytes = entry.size;
+                        bytes_received += entry.size;
+                        file_started = true;
+                        if (on_progress) {
+                            const std::uint64_t remaining =
+                                total_bytes > bytes_received ? (total_bytes - bytes_received) : 0U;
+                            on_progress(TransferProgress{
+                                .current_file_index = file_idx,
+                                .total_files = file_count,
+                                .current_file_name = entry.relative_path,
+                                .bytes_transferred = bytes_received,
+                                .total_bytes = total_bytes,
+                                .bytes_per_second = speed_est.BytesPerSecond(),
+                                .eta_seconds = speed_est.EtaSeconds(remaining),
+                            });
+                        }
+                        continue;
+                    }
+                    if (!sink || res_msg->start_offset != file_written_offsets[file_idx]) {
                         abort_pipeline();
                         abort_remaining(0U);
                         return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
@@ -511,10 +681,24 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                         return MakeError(ErrorCode::ProtocolError,
                                          "FileEnd received before expected byte count");
                     }
+                    if (file_skipped_completed) {
+                        if (!ConstantTimeEqual(completed_entries[file_idx]->full_sha256,
+                                               fin->sha256)) {
+                            abort_pipeline();
+                            abort_remaining(0U);
+                            SendControlBestEffort(channel,
+                                                  CancelMessage{.reason = "SHA-256 hash mismatch"});
+                            return MakeError(
+                                ErrorCode::HashMismatch,
+                                std::format("SHA-256 mismatch for {}", entry.relative_path));
+                        }
+                        file_saved_paths[file_idx] = completed_entries[file_idx]->final_path;
+                        break;
+                    }
                     if (!work_q.Push(RecvWorkItem{
                             .kind = RecvWorkItem::Kind::CommitFile,
                             .file_idx = file_idx,
-                            .offset = 0,
+                            .offset = entry.size,
                             .sha256 = fin->sha256,
                             .rel_path = entry.relative_path,
                             .data = {},
@@ -570,6 +754,12 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
             }
             return std::unexpected(*writer_err);
         }
+        result.saved_paths.reserve(file_count);
+        for (auto& saved : file_saved_paths) {
+            if (!saved.empty()) {
+                result.saved_paths.push_back(std::move(saved));
+            }
+        }
         if (auto res = SendControl(channel, DoneMessage{}); !res) {
             return std::unexpected(res.error());
         }
@@ -590,6 +780,7 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
         auto& hasher = per_file_hasher[file_idx];
         std::uint64_t file_bytes = 0;
         bool file_started = false;
+        bool file_skipped_completed = false;
         write_buf.clear();
 
         auto flush_write_buf = [&]() -> Result<void> {
@@ -598,6 +789,16 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
             }
             const auto raw = std::as_bytes(std::span<const std::uint8_t>(write_buf));
             auto w = sink->Write(raw);
+            if (w.has_value()) {
+                file_written_offsets[file_idx] += write_buf.size();
+                file_bytes_since_ckpt[file_idx] += write_buf.size();
+                if (file_bytes_since_ckpt[file_idx] >= kCheckpointIntervalBytes) {
+                    SaveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root,
+                                       resume_keys[file_idx], file_written_offsets[file_idx],
+                                       hasher);
+                    file_bytes_since_ckpt[file_idx] = 0U;
+                }
+            }
             write_buf.clear();
             return w;
         };
@@ -628,10 +829,21 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                     return MakeError(ErrorCode::ProtocolError, "Out-of-order file_index");
                 }
                 if (!file_started) {
+                    if (!sink) {
+                        auto created = PathFileSink::OpenOrCreateResumable(
+                            dest_root, file_sanitized_paths[file_idx], resume_keys[file_idx]);
+                        if (!created) {
+                            abort_remaining(file_idx);
+                            return std::unexpected(created.error());
+                        }
+                        sink = std::move(*created);
+                    }
                     if (auto sr = sink->SetWriteOffset(0U); !sr) {
                         abort_remaining(file_idx);
                         return std::unexpected(sr.error());
                     }
+                    file_written_offsets[file_idx] = 0U;
+                    file_bytes_since_ckpt[file_idx] = 0U;
                     hasher = Sha256{};
                     file_started = true;
                 }
@@ -652,6 +864,10 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                 file_bytes += data_span.size();
                 bytes_received += data_span.size();
                 speed_est.AddBytes(data_span.size());
+
+                if (limiter != nullptr) {
+                    limiter->Throttle(data_span.size(), cancel_flag);
+                }
 
                 if (on_progress) {
                     const std::uint64_t remaining =
@@ -689,9 +905,40 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
 
             if (const auto* res_msg = std::get_if<FileResumeMessage>(&*msg)) {
                 if (file_started || res_msg->file_index != file_idx ||
-                    res_msg->start_offset == 0U ||
-                    res_msg->start_offset != sink->ExistingSize() ||
-                    res_msg->start_offset >= entry.size) {
+                    res_msg->start_offset == 0U || res_msg->start_offset > entry.size) {
+                    abort_remaining(file_idx);
+                    return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
+                }
+                if (res_msg->start_offset == entry.size) {
+                    if (!completed_entries[file_idx].has_value()) {
+                        abort_remaining(file_idx);
+                        return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
+                    }
+                    if (sink) {
+                        sink->Abort();
+                        sink.reset();
+                    }
+                    file_skipped_completed = true;
+                    file_committed[file_idx] = true;
+                    file_bytes = entry.size;
+                    bytes_received += entry.size;
+                    file_started = true;
+                    if (on_progress) {
+                        const std::uint64_t remaining =
+                            total_bytes > bytes_received ? (total_bytes - bytes_received) : 0U;
+                        on_progress(TransferProgress{
+                            .current_file_index = file_idx,
+                            .total_files = file_count,
+                            .current_file_name = entry.relative_path,
+                            .bytes_transferred = bytes_received,
+                            .total_bytes = total_bytes,
+                            .bytes_per_second = speed_est.BytesPerSecond(),
+                            .eta_seconds = speed_est.EtaSeconds(remaining),
+                        });
+                    }
+                    continue;
+                }
+                if (!sink || res_msg->start_offset != file_written_offsets[file_idx]) {
                     abort_remaining(file_idx);
                     return MakeError(ErrorCode::ProtocolError, "Invalid FileResume offset");
                 }
@@ -720,6 +967,18 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                     return MakeError(ErrorCode::ProtocolError,
                                      "FileEnd received before expected byte count");
                 }
+                if (file_skipped_completed) {
+                    if (!ConstantTimeEqual(completed_entries[file_idx]->full_sha256, fin->sha256)) {
+                        abort_remaining(file_idx);
+                        SendControlBestEffort(channel,
+                                              CancelMessage{.reason = "SHA-256 hash mismatch"});
+                        return MakeError(ErrorCode::HashMismatch,
+                                         std::format("SHA-256 mismatch for {}",
+                                                     entry.relative_path));
+                    }
+                    result.saved_paths.push_back(completed_entries[file_idx]->final_path);
+                    break;
+                }
                 const auto computed = hasher.Finalize();
                 if (!ConstantTimeEqual(computed, fin->sha256)) {
                     abort_remaining(file_idx);
@@ -731,6 +990,12 @@ Result<ReceiveResult> TransferReceiver::ReceiveAfterOffer(SecureChannel& channel
                 if (!committed_path) {
                     abort_remaining(file_idx + 1U);
                     return std::unexpected(committed_path.error());
+                }
+                file_committed[file_idx] = true;
+                RemoveRecvCheckpoint(resume_ctx, use_custom_sinks, dest_root, resume_keys[file_idx]);
+                if (resume_ctx != nullptr && resume_ctx->completed_store != nullptr) {
+                    resume_ctx->completed_store->Record(resume_keys[file_idx], *committed_path,
+                                                        entry.size, computed);
                 }
                 result.saved_paths.push_back(std::move(*committed_path));
                 break;

@@ -128,13 +128,4 @@ std::vector<PeerInfo> PeerRegistry::ListPeers() const {
     return copy;
 }
 
-std::optional<PeerInfo> PeerRegistry::FindByFingerprint(const Fingerprint& fp) const {
-    for (const auto& p : peers_) {
-        if (p.fingerprint == fp) {
-            return p;
-        }
-    }
-    return std::nullopt;
-}
-
 } // namespace pigeon

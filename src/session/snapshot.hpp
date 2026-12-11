@@ -74,9 +74,17 @@ struct SessionSnapshot {
     std::uint16_t tcp_port{0};
     bool discoverable{true};
     bool auto_accept_trusted{true};
+    bool clipboard_sync_enabled{false};
     bool running{false};
+    std::uint64_t send_speed_limit_bps{0};
+    std::uint64_t receive_speed_limit_bps{0};
+    std::uint64_t partial_cache_bytes{0};
+    std::size_t partial_cache_files{0};
     std::uint64_t auto_copy_seq{0};
     std::string auto_copy_text;
+    std::uint64_t clipboard_sync_seq{0};
+    std::string clipboard_sync_text;
+    std::string clipboard_sync_sender;
     std::vector<PeerSnapshot> peers;
     std::vector<TransferSnapshot> transfers;
     std::vector<PendingRequestSnapshot> pending_requests;

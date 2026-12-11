@@ -4,7 +4,7 @@
 - Language: C++23 (`CMAKE_CXX_STANDARD 23`), Clang/LLVM on Windows 10/11 (x64) and Android NDK 29 (Kotlin/Compose shell)
 - Build System: CMake 3.22+ with Ninja (`build/`, `build-release/`, `build-asan/`)
 - Compiler Flags: `-Wall -Wextra -Wpedantic -Werror` (`/W4 /WX /utf-8` on MSVC)
-- Desktop UI & Layout: Win32, Direct3D 12, Skia (`SK_GANESH`, `SK_DIRECT3D`), Yoga Flexbox
+- Desktop UI & Layout: Win32, Direct3D 12, Skia (`SK_GANESH`, `SK_DIRECT3D`), headless rect layout (`window_layout.hpp`)
 - Testing & Tooling: GoogleTest + CTest (`unit_tests`, `integration_tests`), `.clang-format`, `.clang-tidy`, `android` CLI
 
 | Path | Responsibility |
@@ -23,7 +23,7 @@
 - Configure Release: `cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release`
 - Configure ASan: `cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON`
 - Build & Test: `cmake --build build; if ($LASTEXITCODE -eq 0) { ctest --test-dir build --output-on-failure }; if ($LASTEXITCODE -eq 0) { cmake --build build-release }`
-- Android Build: `cd android; ./gradlew assembleDebug testDebugUnitTest; cd ..`
+- Android Build: `cd android; ./gradlew assembleDebug assembleRelease testDebugUnitTest; cd ..`
 
 ## Boundaries
 - **Always:**

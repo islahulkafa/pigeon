@@ -28,7 +28,7 @@ struct IDropTarget;
 namespace pigeon {
 
 enum class MouseButton { Left, Right, Middle };
-enum class CursorShape { Arrow, Hand, IBeam, SizeWE, SizeNS };
+enum class CursorShape { Arrow, IBeam, SizeNS };
 
 struct WindowPlacementState {
     int x{0};
@@ -48,7 +48,6 @@ struct Win32Callbacks {
     std::function<void()> on_paint;
     std::function<void()> on_wake;
     std::function<void()> on_cursor_tick;
-    std::function<void()> on_animation_tick;
     std::function<void()> on_system_settings_changed;
     std::function<void(float x, float y)> on_mouse_move;
     std::function<void(MouseButton btn, bool down, float x, float y, bool ctrl, bool shift)>
@@ -61,6 +60,7 @@ struct Win32Callbacks {
     std::function<void(bool active, std::string hint, float phys_x, float phys_y)> on_drag_state;
     std::function<void(std::vector<std::string>)> on_ipc_args;
     std::function<void(std::string arguments)> on_toast_action;
+    std::function<void()> on_clipboard_update;
     std::function<void()> on_tray_activate;
     std::function<void(std::uint32_t command_id)> on_tray_command;
     std::function<bool()> on_close_requested;
@@ -93,11 +93,8 @@ public:
     void ScheduleHoverTimer(std::uint32_t delay_ms) noexcept;
     void CancelHoverTimer() noexcept;
     void ResetCursorTimer(std::uint32_t interval_ms) noexcept;
-    void SetAnimationActive(bool active) noexcept;
-    [[nodiscard]] bool IsAnimationActive() const noexcept { return anim_timer_active_; }
-    [[nodiscard]] static bool SystemAnimationsEnabled() noexcept;
+    void StopCursorTimer() noexcept;
     void SetDarkTitleBar(bool dark) noexcept;
-    void SetWindowTitle(const std::wstring& title) noexcept;
     void SetCursorShape(CursorShape shape) noexcept;
     [[nodiscard]] WindowPlacementState GetPlacementState() const noexcept;
     void RestorePlacementState(const WindowPlacementState& state) noexcept;
@@ -126,6 +123,7 @@ public:
     [[nodiscard]] static std::optional<std::filesystem::path>
     BrowseFolderDialog(HWND owner, const wchar_t* title = L"Select Folder");
     [[nodiscard]] static std::string GetClipboardText(HWND owner);
+    [[nodiscard]] static bool IsClipboardSensitive(HWND owner) noexcept;
     static void SetClipboardText(HWND owner, std::string_view utf8);
     static void OpenFileDefault(HWND owner, const std::filesystem::path& path);
     static void RevealInExplorer(HWND owner, const std::filesystem::path& path);
@@ -147,9 +145,9 @@ private:
     CursorShape cursor_shape_{CursorShape::Arrow};
     bool minimized_{false};
     bool is_main_window_{true};
-    bool anim_timer_active_{false};
     bool tray_added_{false};
     bool tray_discoverable_{true};
+    HICON tray_icon_{nullptr};
     bool com_initialized_{false};
     bool sleep_inhibited_{false};
     std::atomic<bool> wake_pending_{false};

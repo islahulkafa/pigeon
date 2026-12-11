@@ -1,7 +1,5 @@
 package app.pigeon
 
-import app.pigeon.ui.screens.formatEta
-import app.pigeon.ui.sheets.isHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

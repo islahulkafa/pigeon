@@ -14,7 +14,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
-import app.pigeon.ui.screens.formatEta
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -370,8 +369,8 @@ class ReceiveService : Service() {
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_INCOMING)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("Incoming transfer from ${req.peerName}")
-                .setContentText("${req.fileCount} files (${formatBytes(req.totalBytes)})")
+                .setContentTitle("${req.peerName} wants to send")
+                .setContentText("${formatCount(req.fileCount, "file")}, ${formatBytes(req.totalBytes)}")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .addAction(0, "Accept", acceptIntent)
@@ -399,17 +398,4 @@ fun formatTransferNotificationText(tx: TransferItem): String {
         else "$base, ${formatBytes(tx.speedBps)}/s"
     }
     return base
-}
-
-fun formatBytes(bytes: Long): String {
-    val kb = 1024.0
-    val mb = kb * 1024.0
-    val gb = mb * 1024.0
-    val d = bytes.toDouble()
-    return when {
-        d >= gb -> String.format("%.2f GiB", d / gb)
-        d >= mb -> String.format("%.1f MiB", d / mb)
-        d >= kb -> String.format("%.1f KiB", d / kb)
-        else -> "$bytes B"
-    }
 }

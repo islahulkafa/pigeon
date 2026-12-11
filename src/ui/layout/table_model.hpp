@@ -33,46 +33,6 @@ struct VisibleRows {
     return VisibleRows{first, last, first_y};
 }
 
-[[nodiscard]] inline std::optional<std::size_t>
-HitTestColumnHeader(float local_x, std::span<const float> col_widths) noexcept {
-    if (local_x < 0.0F) {
-        return std::nullopt;
-    }
-    float x = 0.0F;
-    for (std::size_t i = 0; i < col_widths.size(); ++i) {
-        if (local_x >= x && local_x < x + col_widths[i]) {
-            return i;
-        }
-        x += col_widths[i];
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] inline std::optional<std::size_t>
-HitTestColumnDivider(float local_x, std::span<const float> col_widths,
-                     float tolerance = 4.0F) noexcept {
-    std::optional<std::size_t> last_visible;
-    for (std::size_t i = 0; i < col_widths.size(); ++i) {
-        if (col_widths[i] > 0.0F) {
-            last_visible = i;
-        }
-    }
-    if (!last_visible.has_value()) {
-        return std::nullopt;
-    }
-    float x = 0.0F;
-    for (std::size_t i = 0; i < col_widths.size(); ++i) {
-        if (col_widths[i] <= 0.0F) {
-            continue;
-        }
-        x += col_widths[i];
-        if (i != *last_visible && std::abs(local_x - x) <= tolerance) {
-            return i;
-        }
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] inline std::array<float, 6> ComputeProportionWidths(float available_width,
                                                                   std::span<const float, 6> weights,
                                                                   std::span<const float, 6> mins) noexcept {

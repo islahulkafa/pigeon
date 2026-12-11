@@ -9,23 +9,18 @@
 #include "include/gpu/ganesh/d3d/GrD3DBackendSurface.h"
 #include "include/gpu/ganesh/d3d/GrD3DDirectContext.h"
 #include "include/gpu/ganesh/d3d/GrD3DTypes.h"
-#include "include/ports/SkTypeface_win.h"
 
 #include <algorithm>
 
 namespace pigeon {
 
-D3D12SkiaBackend::~D3D12SkiaBackend() noexcept { Shutdown(); }
+SharedD3D12Context::~SharedD3D12Context() noexcept { Shutdown(); }
 
-bool D3D12SkiaBackend::Initialize(HWND hwnd, int width, int height) {
-    Shutdown();
-    hwnd_ = hwnd;
-    width_ = std::max(1, width);
-    height_ = std::max(1, height);
-
-    if (font_mgr_ == nullptr) {
-        font_mgr_ = SkFontMgr_New_DirectWrite();
+bool SharedD3D12Context::Initialize() {
+    if (initialized_ && gr_context_ != nullptr) {
+        return true;
     }
+    Shutdown();
 
     UINT dxgi_flags = 0;
 #ifndef NDEBUG
@@ -87,6 +82,94 @@ bool D3D12SkiaBackend::Initialize(HWND hwnd, int width, int height) {
         return false;
     }
     next_fence_value_ = 1;
+
+    GrD3DBackendContext backend_ctx{};
+    backend_ctx.fAdapter.retain(adapter_.Get());
+    backend_ctx.fDevice.retain(device_.Get());
+    backend_ctx.fQueue.retain(queue_.Get());
+    backend_ctx.fProtectedContext = GrProtected::kNo;
+    gr_context_ = GrDirectContexts::MakeD3D(backend_ctx);
+    if (!gr_context_) {
+        return false;
+    }
+    initialized_ = true;
+    return true;
+}
+
+void SharedD3D12Context::Shutdown() noexcept {
+    initialized_ = false;
+    if (queue_ && fence_) {
+        WaitForGpuIdle();
+    }
+    if (gr_context_) {
+        gr_context_->abandonContext();
+        gr_context_.reset();
+    }
+    if (fence_event_ != nullptr) {
+        CloseHandle(fence_event_);
+        fence_event_ = nullptr;
+    }
+    fence_.Reset();
+    queue_.Reset();
+    device_.Reset();
+    adapter_.Reset();
+    factory_.Reset();
+}
+
+bool SharedD3D12Context::Recover() {
+    Shutdown();
+    return Initialize();
+}
+
+void SharedD3D12Context::WaitForFence(std::uint64_t val) noexcept {
+    if (val == 0 || !fence_ || fence_event_ == nullptr) {
+        return;
+    }
+    if (fence_->GetCompletedValue() < val) {
+        fence_->SetEventOnCompletion(val, fence_event_);
+        WaitForSingleObjectEx(fence_event_, INFINITE, FALSE);
+    }
+}
+
+void SharedD3D12Context::WaitForGpuIdle() noexcept {
+    if (!queue_ || !fence_ || fence_event_ == nullptr) {
+        return;
+    }
+    const std::uint64_t val = next_fence_value_++;
+    if (SUCCEEDED(queue_->Signal(fence_.Get(), val))) {
+        WaitForFence(val);
+    }
+}
+
+std::uint64_t SharedD3D12Context::SignalFence() noexcept {
+    if (!queue_ || !fence_) {
+        return 0;
+    }
+    const std::uint64_t val = next_fence_value_++;
+    if (SUCCEEDED(queue_->Signal(fence_.Get(), val))) {
+        return val;
+    }
+    return 0;
+}
+
+D3D12SkiaBackend::~D3D12SkiaBackend() noexcept { Shutdown(); }
+
+bool D3D12SkiaBackend::Initialize(HWND hwnd, int width, int height, SharedD3D12Context* shared) {
+    Shutdown();
+    hwnd_ = hwnd;
+    width_ = std::max(1, width);
+    height_ = std::max(1, height);
+
+    if (shared != nullptr) {
+        shared_ = shared;
+    } else {
+        owned_shared_ = std::make_unique<SharedD3D12Context>();
+        shared_ = owned_shared_.get();
+    }
+    if (!shared_->Initialize()) {
+        return false;
+    }
+
     frame_fences_.fill(0);
 
     DXGI_SWAP_CHAIN_DESC1 sc_desc{};
@@ -100,22 +183,12 @@ bool D3D12SkiaBackend::Initialize(HWND hwnd, int width, int height) {
     sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
     ComPtr<IDXGISwapChain1> swap_chain1;
-    if (FAILED(factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd_, &sc_desc, nullptr, nullptr,
-                                                swap_chain1.Put()))) {
+    if (FAILED(shared_->Factory()->CreateSwapChainForHwnd(shared_->Queue(), hwnd_, &sc_desc,
+                                                          nullptr, nullptr, swap_chain1.Put()))) {
         return false;
     }
-    factory_->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
+    shared_->Factory()->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
     if (FAILED(swap_chain1->QueryInterface(IID_IDXGISwapChain3, swap_chain_.PutVoid()))) {
-        return false;
-    }
-
-    GrD3DBackendContext backend_ctx{};
-    backend_ctx.fAdapter.retain(adapter_.Get());
-    backend_ctx.fDevice.retain(device_.Get());
-    backend_ctx.fQueue.retain(queue_.Get());
-    backend_ctx.fProtectedContext = GrProtected::kNo;
-    gr_context_ = GrDirectContexts::MakeD3D(backend_ctx);
-    if (!gr_context_) {
         return false;
     }
 
@@ -127,7 +200,7 @@ bool D3D12SkiaBackend::Initialize(HWND hwnd, int width, int height) {
 }
 
 bool D3D12SkiaBackend::Resize(int width, int height) {
-    if (!initialized_ || !swap_chain_) {
+    if (!initialized_ || !swap_chain_ || shared_ == nullptr) {
         return false;
     }
     const int safe_w = std::max(1, width);
@@ -136,7 +209,7 @@ bool D3D12SkiaBackend::Resize(int width, int height) {
         return true;
     }
 
-    WaitForGpuIdle();
+    shared_->WaitForGpuIdle();
     ReleaseSwapChainBuffers();
 
     const HRESULT hr =
@@ -156,32 +229,27 @@ bool D3D12SkiaBackend::Resize(int width, int height) {
 
 void D3D12SkiaBackend::Shutdown() noexcept {
     initialized_ = false;
-    if (queue_ && fence_) {
-        WaitForGpuIdle();
+    if (shared_ != nullptr) {
+        for (const std::uint64_t val : frame_fences_) {
+            shared_->WaitForFence(val);
+        }
     }
+    frame_fences_.fill(0);
     ReleaseSwapChainBuffers();
-    if (gr_context_) {
-        gr_context_->abandonContext();
-        gr_context_.reset();
-    }
     swap_chain_.Reset();
-    if (fence_event_ != nullptr) {
-        CloseHandle(fence_event_);
-        fence_event_ = nullptr;
+    if (owned_shared_) {
+        owned_shared_->Shutdown();
+        owned_shared_.reset();
     }
-    fence_.Reset();
-    queue_.Reset();
-    device_.Reset();
-    adapter_.Reset();
-    factory_.Reset();
+    shared_ = nullptr;
 }
 
 SkCanvas* D3D12SkiaBackend::BeginFrame() {
-    if (!initialized_ || !swap_chain_ || !gr_context_) {
+    if (!initialized_ || !swap_chain_ || shared_ == nullptr || !shared_->IsReady()) {
         return nullptr;
     }
     current_frame_index_ = swap_chain_->GetCurrentBackBufferIndex();
-    WaitForFrame(current_frame_index_);
+    shared_->WaitForFence(frame_fences_[current_frame_index_]);
 
     SkSurface* surface = surfaces_[current_frame_index_].get();
     if (surface == nullptr) {
@@ -191,7 +259,7 @@ SkCanvas* D3D12SkiaBackend::BeginFrame() {
 }
 
 bool D3D12SkiaBackend::EndFrame() {
-    if (!initialized_ || !swap_chain_ || !gr_context_) {
+    if (!initialized_ || !swap_chain_ || shared_ == nullptr || !shared_->IsReady()) {
         return false;
     }
     SkSurface* surface = surfaces_[current_frame_index_].get();
@@ -199,8 +267,9 @@ bool D3D12SkiaBackend::EndFrame() {
         return false;
     }
 
-    gr_context_->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo{});
-    if (!gr_context_->submit(GrSyncCpu::kNo)) {
+    auto* gr = shared_->GrContext();
+    gr->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo{});
+    if (!gr->submit(GrSyncCpu::kNo)) {
         return RecoverDevice();
     }
 
@@ -212,14 +281,15 @@ bool D3D12SkiaBackend::EndFrame() {
         return false;
     }
 
-    const std::uint64_t signal_val = next_fence_value_++;
-    if (SUCCEEDED(queue_->Signal(fence_.Get(), signal_val))) {
+    const std::uint64_t signal_val = shared_->SignalFence();
+    if (signal_val != 0U) {
         frame_fences_[current_frame_index_] = signal_val;
     }
     return true;
 }
 
 bool D3D12SkiaBackend::CreateSwapChainBuffers(int width, int height) {
+    auto* gr = shared_->GrContext();
     for (std::uint32_t i = 0; i < kBufferCount; ++i) {
         if (FAILED(swap_chain_->GetBuffer(i, IID_ID3D12Resource, backbuffers_[i].PutVoid()))) {
             return false;
@@ -232,9 +302,8 @@ bool D3D12SkiaBackend::CreateSwapChainBuffers(int width, int height) {
         info.fLevelCount = 1;
 
         const GrBackendRenderTarget rt = GrBackendRenderTargets::MakeD3D(width, height, info);
-        surfaces_[i] =
-            SkSurfaces::WrapBackendRenderTarget(gr_context_.get(), rt, kTopLeft_GrSurfaceOrigin,
-                                                kRGBA_8888_SkColorType, nullptr, nullptr);
+        surfaces_[i] = SkSurfaces::WrapBackendRenderTarget(
+            gr, rt, kTopLeft_GrSurfaceOrigin, kRGBA_8888_SkColorType, nullptr, nullptr);
         if (!surfaces_[i]) {
             return false;
         }
@@ -243,49 +312,28 @@ bool D3D12SkiaBackend::CreateSwapChainBuffers(int width, int height) {
 }
 
 void D3D12SkiaBackend::ReleaseSwapChainBuffers() noexcept {
-    if (gr_context_) {
-        gr_context_->flushAndSubmit(GrSyncCpu::kYes);
+    if (shared_ != nullptr && shared_->GrContext() != nullptr) {
+        shared_->GrContext()->flushAndSubmit(GrSyncCpu::kYes);
     }
     for (std::uint32_t i = 0; i < kBufferCount; ++i) {
         surfaces_[i].reset();
         backbuffers_[i].Reset();
     }
-    if (gr_context_) {
-        gr_context_->freeGpuResources();
-    }
-}
-
-void D3D12SkiaBackend::WaitForFrame(std::uint32_t frame_index) noexcept {
-    const std::uint64_t val = frame_fences_[frame_index];
-    if (val == 0 || !fence_ || fence_event_ == nullptr) {
-        return;
-    }
-    if (fence_->GetCompletedValue() < val) {
-        fence_->SetEventOnCompletion(val, fence_event_);
-        WaitForSingleObjectEx(fence_event_, INFINITE, FALSE);
-    }
-}
-
-void D3D12SkiaBackend::WaitForGpuIdle() noexcept {
-    if (!queue_ || !fence_ || fence_event_ == nullptr) {
-        return;
-    }
-    const std::uint64_t val = next_fence_value_++;
-    if (SUCCEEDED(queue_->Signal(fence_.Get(), val))) {
-        if (fence_->GetCompletedValue() < val) {
-            fence_->SetEventOnCompletion(val, fence_event_);
-            WaitForSingleObjectEx(fence_event_, INFINITE, FALSE);
-        }
-    }
-    frame_fences_.fill(val);
 }
 
 bool D3D12SkiaBackend::RecoverDevice() {
     const HWND hwnd = hwnd_;
     const int w = width_;
     const int h = height_;
+    SharedD3D12Context* shared = shared_;
+    const bool owns = (owned_shared_ != nullptr);
     Shutdown();
-    return hwnd != nullptr && Initialize(hwnd, w, h);
+    if (shared != nullptr && !owns) {
+        if (!shared->Recover()) {
+            return false;
+        }
+    }
+    return hwnd != nullptr && Initialize(hwnd, w, h, owns ? nullptr : shared);
 }
 
 } // namespace pigeon

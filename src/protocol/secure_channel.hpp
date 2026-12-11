@@ -45,8 +45,8 @@ public:
     [[nodiscard]] const X25519Key& RemoteStaticKey() const noexcept {
         return state_.remote_static_key;
     }
-    [[nodiscard]] Fingerprint RemoteFingerprint() const noexcept {
-        return ComputeSha256(state_.remote_static_key);
+    [[nodiscard]] const Fingerprint& RemoteFingerprint() const noexcept {
+        return remote_fp_;
     }
     [[nodiscard]] const Sha256Digest& HandshakeHash() const noexcept {
         return state_.handshake_hash;
@@ -55,7 +55,8 @@ public:
 
 private:
     SecureChannel(NativeSocket socket, NoiseSessionState state) noexcept
-        : socket_(std::move(socket)), state_(std::move(state)) {}
+        : socket_(std::move(socket)), state_(std::move(state)),
+          remote_fp_(ComputeSha256(state_.remote_static_key)) {}
 
     [[nodiscard]] static Result<void> WriteExact(NativeSocket& sock,
                                                  std::span<const std::uint8_t> data);
@@ -68,6 +69,7 @@ private:
 
     NativeSocket socket_;
     NoiseSessionState state_{};
+    Fingerprint remote_fp_{};
     std::vector<std::uint8_t> tx_batch_buf_;
     std::vector<std::uint8_t> rx_frame_buf_;
     std::vector<std::uint8_t> rx_stream_buf_;

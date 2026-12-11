@@ -116,7 +116,7 @@ fun SettingsDarkPreview() {
                 bgDiscoverable = false,
                 themeMode = PigeonThemeMode.Dark,
                 onToggleBg = {},
-                onSaveSettings = { _, _ -> },
+                onSaveSettings = { _, _, _, _, _ -> },
                 onSelectThemeMode = {},
                 onCopyFingerprint = {},
                 onRevokeTrusted = {},

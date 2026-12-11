@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace pigeon {
@@ -45,5 +47,15 @@ struct ThemePalette {
 };
 
 [[nodiscard]] double ContrastRatio(ColorRgba fg, ColorRgba bg) noexcept;
+
+[[nodiscard]] inline ColorRgba LerpColor(ColorRgba a, ColorRgba b, float t) noexcept {
+    const float u = std::clamp(t, 0.0F, 1.0F);
+    auto lerp_u8 = [u](std::uint8_t x, std::uint8_t y) noexcept -> std::uint8_t {
+        const float v =
+            static_cast<float>(x) + (static_cast<float>(y) - static_cast<float>(x)) * u;
+        return static_cast<std::uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+    };
+    return ColorRgba{lerp_u8(a.r, b.r), lerp_u8(a.g, b.g), lerp_u8(a.b, b.b), lerp_u8(a.a, b.a)};
+}
 
 } // namespace pigeon

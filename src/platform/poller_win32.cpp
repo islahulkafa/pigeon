@@ -8,6 +8,11 @@
 
 namespace pigeon {
 
+struct Poller::WinScratch {
+    std::vector<WSAPOLLFD> fds;
+};
+
+Poller::Poller() noexcept = default;
 Poller::~Poller() noexcept = default;
 Poller::Poller(Poller&& other) noexcept = default;
 Poller& Poller::operator=(Poller&& other) noexcept = default;
@@ -40,6 +45,7 @@ Result<Poller> Poller::Create() {
     poller.wakeup_rx_ = std::move(*rx);
     poller.wakeup_tx_ = std::move(*tx);
     poller.wakeup_ep_ = *ep;
+    poller.scratch_ = std::make_unique<WinScratch>();
     return poller;
 }
 
@@ -66,13 +72,12 @@ Result<void> Poller::Update(NativeSocketHandle handle, PollEvents interest) {
     return MakeError(ErrorCode::NotFound, "Socket handle not registered in Poller");
 }
 
-Result<void> Poller::Remove(NativeSocketHandle handle) {
-    std::erase_if(entries_, [handle](const Entry& entry) { return entry.handle == handle; });
-    return {};
-}
-
 Result<std::vector<ReadyEvent>> Poller::Poll(std::chrono::milliseconds timeout) {
-    std::vector<WSAPOLLFD> fds;
+    if (!scratch_) {
+        scratch_ = std::make_unique<WinScratch>();
+    }
+    auto& fds = scratch_->fds;
+    fds.clear();
     fds.reserve(entries_.size() + 1U);
 
     WSAPOLLFD wake_fd{};

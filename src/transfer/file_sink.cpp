@@ -59,6 +59,36 @@ void PruneStalePartials(const std::filesystem::path& dest_root,
     }
 }
 
+PartialCacheStats InspectPartialCache(const std::filesystem::path& dest_root) noexcept {
+    PartialCacheStats stats{};
+    std::error_code ec;
+    const auto partial_dir = dest_root / ".pigeon-partial";
+    if (!std::filesystem::exists(partial_dir, ec)) {
+        return stats;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(partial_dir, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const auto sz = entry.file_size(ec);
+        if (!ec) {
+            stats.total_bytes += sz;
+        }
+        if (entry.path().extension() == ".part") {
+            ++stats.file_count;
+        }
+    }
+    return stats;
+}
+
+void ClearPartialCache(const std::filesystem::path& dest_root) noexcept {
+    std::error_code ec;
+    const auto partial_dir = dest_root / ".pigeon-partial";
+    if (std::filesystem::exists(partial_dir, ec)) {
+        std::filesystem::remove_all(partial_dir, ec);
+    }
+}
+
 Result<std::unique_ptr<PathFileSink>>
 PathFileSink::Create(const std::filesystem::path& dest_root,
                      const std::filesystem::path& sanitized_rel_path) {
@@ -114,6 +144,17 @@ Result<void> PathFileSink::SetWriteOffset(std::uint64_t offset) {
         existing_size_ = 0U;
     }
     offset_ = offset;
+    return {};
+}
+
+Result<void> PathFileSink::TruncateTo(std::uint64_t size) {
+    if (auto r = file_.SetLength(size); !r) {
+        return std::unexpected(r.error());
+    }
+    existing_size_ = size;
+    if (offset_ > size) {
+        offset_ = size;
+    }
     return {};
 }
 
@@ -181,6 +222,9 @@ void PathFileSink::Abort() noexcept {
     file_.Close();
     std::error_code ec;
     std::filesystem::remove(part_path_, ec);
+    auto ckpt_path = part_path_;
+    ckpt_path.replace_extension(".ckpt");
+    std::filesystem::remove(ckpt_path, ec);
     const auto partial_dir = part_path_.parent_path();
     if (partial_dir.filename() == ".pigeon-partial" &&
         std::filesystem::is_empty(partial_dir, ec)) {
@@ -219,6 +263,17 @@ Result<void> FdFileSink::SetWriteOffset(std::uint64_t offset) {
         existing_size_ = 0U;
     }
     offset_ = offset;
+    return {};
+}
+
+Result<void> FdFileSink::TruncateTo(std::uint64_t size) {
+    if (auto r = file_.SetLength(size); !r) {
+        return std::unexpected(r.error());
+    }
+    existing_size_ = size;
+    if (offset_ > size) {
+        offset_ = size;
+    }
     return {};
 }
 

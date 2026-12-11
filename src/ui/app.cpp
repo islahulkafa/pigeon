@@ -1,12 +1,13 @@
 #include "ui/app.hpp"
 
-#include "core/version.hpp"
 #include "protocol/message_codec.hpp"
 #include "ui/layout/ipc_codec.hpp"
 #include "ui/layout/toast_codec.hpp"
 
+#include "include/core/SkFontMgr.h"
 #include "include/core/SkFontStyle.h"
 #include "include/core/SkTypeface.h"
+#include "include/ports/SkTypeface_win.h"
 
 #include <algorithm>
 #include <format>
@@ -45,7 +46,18 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
     cb.on_wake = [this]() { OnWakeFromSession(); };
     cb.on_cursor_tick = [this]() {
         cursor_visible_ = !cursor_visible_;
-        window_.RequestRedraw();
+        if (search_input_.focused) {
+            window_.RequestRedraw();
+        }
+        if (add_device_host_.active) {
+            add_device_host_.window.RequestRedraw();
+        }
+        if (send_text_host_.active) {
+            send_text_host_.window.RequestRedraw();
+        }
+        if (settings_host_.active) {
+            settings_host_.window.RequestRedraw();
+        }
     };
     cb.on_system_settings_changed = [this]() {
         if (settings_.theme_mode == ThemeMode::System) {
@@ -90,6 +102,25 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
         window_.RequestRedraw();
     };
     cb.on_toast_action = [this](std::string args) { HandleToastAction(args); };
+    cb.on_clipboard_update = [this]() {
+        if (!settings_.clipboard_sync_enabled || !snapshot_ || !snapshot_->running) {
+            return;
+        }
+        if (Win32Window::IsClipboardSensitive(window_.Hwnd())) {
+            return;
+        }
+        std::string text = Win32Window::GetClipboardText(window_.Hwnd());
+        if (text.empty() || text.size() > kMaxTextMessageBytes) {
+            return;
+        }
+        const auto hash = ComputeSha256(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+        if (last_applied_clip_hash_.has_value() && *last_applied_clip_hash_ == hash) {
+            return;
+        }
+        last_applied_clip_hash_ = hash;
+        (void)session_.BroadcastClipboard(std::move(text));
+    };
     cb.on_tray_command = [this](std::uint32_t cmd) { OnTrayCommand(cmd); };
     cb.on_close_requested = [this]() {
         SaveUiStateNow();
@@ -97,7 +128,7 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
             window_.ShowToast(ToastSpec{
                 .tag = "tray",
                 .title = "Pigeon",
-                .body = "Running in system tray and staying discoverable.",
+                .body = "Running in tray",
                 .launch_args = "show_main:0",
                 .silent = true,
                 .buttons = {},
@@ -141,7 +172,7 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
     InitFonts();
     ApplyThemeMode(settings_.theme_mode);
     window_.SetTrayDiscoverableChecked(settings_.stay_discoverable_in_tray);
-    window_.ResetCursorTimer(530);
+    UpdateCursorBlinkTimer();
 
     session_.SetWakeCallback([this]() { window_.PostWake(); });
     if (auto res = session_.Start(settings_); !res) {
@@ -166,21 +197,17 @@ void PigeonApp::Shutdown() noexcept {
     }
     shutting_down_ = true;
     SaveUiStateNow();
-    CloseSecondaryHost(incoming_host_);
-    CloseSecondaryHost(pair_host_);
-    CloseSecondaryHost(add_device_host_);
-    CloseSecondaryHost(qr_host_);
-    CloseSecondaryHost(send_files_host_);
-    CloseSecondaryHost(send_text_host_);
-    CloseSecondaryHost(settings_host_);
-    CloseSecondaryHost(about_host_);
+    window_.StopCursorTimer();
+    for (SecondaryHost* host : AllSecondaryHosts()) {
+        CloseSecondaryHost(*host);
+    }
     session_.SetWakeCallback({});
     session_.Stop();
     backend_.Shutdown();
 }
 
 void PigeonApp::InitFonts() {
-    auto fm = backend_.FontMgr();
+    auto fm = SkFontMgr_New_DirectWrite();
     sk_sp<SkTypeface> regular;
     sk_sp<SkTypeface> semibold;
     if (fm != nullptr) {
@@ -200,64 +227,16 @@ void PigeonApp::RebuildLayout() {
     const float logical_w = static_cast<float>(backend_.Width()) / dpi;
     const float logical_h = static_cast<float>(backend_.Height()) / dpi;
 
-    YogaNode root;
-    root.SetFlexDirection(YGFlexDirectionColumn);
-
-    auto menu_n = std::make_unique<YogaNode>();
-    menu_n->SetHeight(24.0F);
-    auto* menu = root.AddChild(std::move(menu_n));
-
-    auto tool_n = std::make_unique<YogaNode>();
-    tool_n->SetHeight(36.0F);
-    auto* tool = root.AddChild(std::move(tool_n));
-
-    auto middle_n = std::make_unique<YogaNode>();
-    middle_n->SetFlexDirection(YGFlexDirectionRow);
-    middle_n->SetFlexGrow(1.0F);
-    auto* middle = root.AddChild(std::move(middle_n));
-
-    auto sb_n = std::make_unique<YogaNode>();
-    sb_n->SetWidth(sidebar_visible_ ? 188.0F : 0.0F);
-    if (!sidebar_visible_) {
-        sb_n->SetDisplay(YGDisplayNone);
-    }
-    auto* sb = middle->AddChild(std::move(sb_n));
-
-    auto content_n = std::make_unique<YogaNode>();
-    content_n->SetFlexDirection(YGFlexDirectionColumn);
-    content_n->SetFlexGrow(1.0F);
-    auto* content = middle->AddChild(std::move(content_n));
-
-    auto tbl_n = std::make_unique<YogaNode>();
-    tbl_n->SetFlexGrow(1.0F);
-    auto* tbl = content->AddChild(std::move(tbl_n));
-
-    auto split_n = std::make_unique<YogaNode>();
-    split_n->SetHeight(inspector_open_ ? 4.0F : 0.0F);
-    auto* split = content->AddChild(std::move(split_n));
-
-    auto insp_n = std::make_unique<YogaNode>();
-    insp_n->SetHeight(inspector_open_ ? split_.bottom_height : 0.0F);
-    auto* insp = content->AddChild(std::move(insp_n));
-
-    auto strip_n = std::make_unique<YogaNode>();
-    strip_n->SetHeight(24.0F);
-    auto* strip = content->AddChild(std::move(strip_n));
-
-    auto status_n = std::make_unique<YogaNode>();
-    status_n->SetHeight(24.0F);
-    auto* status = root.AddChild(std::move(status_n));
-
-    root.Calculate(logical_w, logical_h);
-
-    menubar_rect_ = ToSkRect(menu->AbsoluteRect());
-    toolbar_rect_ = ToSkRect(tool->AbsoluteRect());
-    sidebar_rect_ = ToSkRect(sb->AbsoluteRect());
-    table_rect_ = ToSkRect(tbl->AbsoluteRect());
-    split_rect_ = ToSkRect(split->AbsoluteRect());
-    inspector_rect_ = ToSkRect(insp->AbsoluteRect());
-    inspector_tab_strip_rect_ = ToSkRect(strip->AbsoluteRect());
-    statusbar_rect_ = ToSkRect(status->AbsoluteRect());
+    const auto layout = ComputeWindowLayout(logical_w, logical_h, sidebar_visible_,
+                                            inspector_open_, split_.bottom_height);
+    menubar_rect_ = ToSkRect(layout.menubar);
+    toolbar_rect_ = ToSkRect(layout.toolbar);
+    sidebar_rect_ = ToSkRect(layout.sidebar);
+    table_rect_ = ToSkRect(layout.table);
+    split_rect_ = ToSkRect(layout.split);
+    inspector_rect_ = ToSkRect(layout.inspector);
+    inspector_tab_strip_rect_ = ToSkRect(layout.inspector_tab_strip);
+    statusbar_rect_ = ToSkRect(layout.statusbar);
 }
 
 void PigeonApp::OnWakeFromSession() {
@@ -279,8 +258,15 @@ void PigeonApp::OnWakeFromSession() {
             }
         }
     }
-    window_.SetTaskbarProgress(has_active ? TaskbarProgressMode::Normal : TaskbarProgressMode::None,
-                               done, total);
+    const TaskbarProgressMode tb_mode =
+        has_active ? TaskbarProgressMode::Normal : TaskbarProgressMode::None;
+    if (tb_mode != last_taskbar_mode_ ||
+        (has_active && (done != last_taskbar_done_ || total != last_taskbar_total_))) {
+        last_taskbar_mode_ = tb_mode;
+        last_taskbar_done_ = done;
+        last_taskbar_total_ = total;
+        window_.SetTaskbarProgress(tb_mode, done, total);
+    }
     window_.SetPreventSleep(has_active || has_pending);
 
     if (snapshot_) {
@@ -315,21 +301,22 @@ void PigeonApp::OnWakeFromSession() {
                             }
                         } else if (t.direction == TransferDirection::Receive &&
                                    !t.saved_paths.empty()) {
-                            spec.body = std::format("Received {} file(s) from {}.", t.file_count,
+                            spec.body = std::format("Received {} from {}",
+                                                    FormatCount(t.file_count, "file", "files"),
                                                     t.peer_name);
                             spec.buttons.push_back(
                                 ToastButton{"Open File", "open_file:" + id_str});
                             spec.buttons.push_back(
                                 ToastButton{"Show in Folder", "open_folder:" + id_str});
                         } else {
-                            spec.body = std::format("Completed transfer with {}.", t.peer_name);
+                            spec.body = std::format("Completed with {}", t.peer_name);
                         }
                         window_.ShowToast(spec);
                     } else if (t.status == TransferStatus::Failed) {
                         ToastSpec spec{
                             .tag = "tx_" + id_str,
                             .title = "Transfer Failed",
-                            .body = std::format("Transfer with {} failed.", t.peer_name),
+                            .body = t.peer_name,
                             .launch_args = "show_transfers:" + id_str,
                             .silent = false,
                             .buttons = {},
@@ -367,9 +354,22 @@ void PigeonApp::OnWakeFromSession() {
         }
     }
 
+    if (snapshot_ && snapshot_->clipboard_sync_seq > last_clipboard_sync_seq_) {
+        last_clipboard_sync_seq_ = snapshot_->clipboard_sync_seq;
+        if (!snapshot_->clipboard_sync_text.empty()) {
+            last_applied_clip_hash_ = ComputeSha256(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(snapshot_->clipboard_sync_text.data()),
+                snapshot_->clipboard_sync_text.size()));
+            Win32Window::SetClipboardText(window_.Hwnd(), snapshot_->clipboard_sync_text);
+        }
+    }
+
     if (send_files_host_.active && snapshot_) {
         send_files_dialog_.UpdatePeers(snapshot_->peers);
         send_files_host_.window.RequestRedraw();
+    }
+    if (web_share_host_.active) {
+        web_share_host_.window.RequestRedraw();
     }
     CheckPendingRequests();
     window_.RequestRedraw();
@@ -410,8 +410,8 @@ void PigeonApp::CheckPendingRequests() {
             if (req.is_pair_request) {
                 spec.title = "Pair Request from " + req.peer_name;
                 spec.body = req.pairing_code.empty()
-                                ? "A nearby device wants to pair."
-                                : std::format("Pairing code: {}", req.pairing_code);
+                                ? std::string{}
+                                : std::format("Code: {}", req.pairing_code);
                 spec.buttons.push_back(ToastButton{"Accept", "accept_pair:" + id_str});
                 spec.buttons.push_back(ToastButton{"Decline", "decline_pair:" + id_str});
             } else if (req.is_text_request) {
@@ -426,8 +426,9 @@ void PigeonApp::CheckPendingRequests() {
                 spec.buttons.push_back(ToastButton{"Decline", "decline_tx:" + id_str});
             } else {
                 const std::size_t fc = req.manifest.FileCount();
-                spec.title = std::format("{} wants to send {} file(s)", req.peer_name, fc);
-                spec.body = std::format("Total size: {}", FormatBytes(req.manifest.TotalBytes()));
+                spec.title = std::format("{} wants to send {}", req.peer_name,
+                                         FormatCount(fc, "file", "files"));
+                spec.body = FormatBytes(req.manifest.TotalBytes());
                 spec.buttons.push_back(ToastButton{"Accept", "accept_tx:" + id_str});
                 spec.buttons.push_back(ToastButton{"Decline", "decline_tx:" + id_str});
             }
@@ -573,27 +574,38 @@ void PigeonApp::ApplyTheme(bool dark) {
     dark_theme_ = dark;
     palette_ = dark ? ThemePalette::Dark() : ThemePalette::Light();
     window_.SetDarkTitleBar(dark);
-    if (incoming_host_.active) {
-        incoming_host_.window.SetDarkTitleBar(dark);
-        incoming_host_.window.RequestRedraw();
-    }
-    if (pair_host_.active) {
-        pair_host_.window.SetDarkTitleBar(dark);
-        pair_host_.window.RequestRedraw();
-    }
-    if (add_device_host_.active) {
-        add_device_host_.window.SetDarkTitleBar(dark);
-        add_device_host_.window.RequestRedraw();
-    }
-    if (settings_host_.active) {
-        settings_host_.window.SetDarkTitleBar(dark);
-        settings_host_.window.RequestRedraw();
-    }
-    if (about_host_.active) {
-        about_host_.window.SetDarkTitleBar(dark);
-        about_host_.window.RequestRedraw();
+    for (SecondaryHost* host : AllSecondaryHosts()) {
+        if (host->active) {
+            host->window.SetDarkTitleBar(dark);
+            host->window.RequestRedraw();
+        }
     }
     window_.RequestRedraw();
+}
+
+std::array<PigeonApp::SecondaryHost*, 9> PigeonApp::AllSecondaryHosts() noexcept {
+    return {&incoming_host_,   &pair_host_,      &add_device_host_,
+            &qr_host_,         &send_files_host_, &send_text_host_,
+            &settings_host_,   &about_host_,     &web_share_host_};
+}
+
+bool PigeonApp::AnyTextInputFocused() const noexcept {
+    return search_input_.focused || add_device_host_.active || send_text_host_.active ||
+           settings_host_.active;
+}
+
+void PigeonApp::UpdateCursorBlinkTimer() noexcept {
+    const bool want = AnyTextInputFocused();
+    if (want == cursor_timer_running_) {
+        return;
+    }
+    cursor_timer_running_ = want;
+    if (want) {
+        cursor_visible_ = true;
+        window_.ResetCursorTimer(530);
+    } else {
+        window_.StopCursorTimer();
+    }
 }
 
 void PigeonApp::SaveUiStateNow() const noexcept {

@@ -26,7 +26,7 @@ void IncomingRequestDialog::Render(SkCanvas* canvas, float w, float h, const SkF
         DrawTextBox(canvas, std::format("Incoming text from {}", req_.peer_name), font_header,
                     palette.text_primary, SkRect::MakeXYWH(body.x, body.y, body.w, 24.0F));
         DrawTextBox(canvas,
-                    std::format("{} bytes  |  Fingerprint {}", req_.text_content.size(),
+                    std::format("{}, {}", FormatBytes(req_.text_content.size()),
                                 ShortFingerprint(req_.peer_fingerprint)),
                     font_small, palette.text_secondary,
                     SkRect::MakeXYWH(body.x, body.y + 26.0F, body.w, 18.0F));
@@ -66,7 +66,7 @@ void IncomingRequestDialog::Render(SkCanvas* canvas, float w, float h, const SkF
                 palette.text_primary, SkRect::MakeXYWH(body.x, body.y, body.w, 24.0F));
     DrawTextBox(
         canvas,
-        std::format("{} files, {} total  |  Fingerprint {}", req_.manifest.FileCount(),
+        std::format("{}, {}, {}", FormatCount(req_.manifest.FileCount(), "file", "files"),
                     FormatBytes(req_.manifest.TotalBytes()),
                     ShortFingerprint(req_.peer_fingerprint)),
         font_small, palette.text_secondary,

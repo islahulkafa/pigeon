@@ -134,26 +134,29 @@ void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color, float
     }
     case IconId::Settings: {
         canvas->drawCircle(12.0F, 12.0F, 3.0F, stroke);
-        SkPathBuilder pb;
-        constexpr int kTeeth = 8;
-        constexpr float kPi = 3.14159265F;
-        for (int i = 0; i < kTeeth; ++i) {
-            const float a0 = (static_cast<float>(i) * 2.0F * kPi) / static_cast<float>(kTeeth);
-            const auto pt = [](float r, float a) {
-                return SkPoint{12.0F + r * std::cos(a), 12.0F + r * std::sin(a)};
-            };
-            if (i == 0) {
-                pb.moveTo(pt(6.8F, a0));
-            } else {
-                pb.lineTo(pt(6.8F, a0));
+        static const SkPath kGearPath = []() {
+            SkPathBuilder pb;
+            constexpr int kTeeth = 8;
+            constexpr float kPi = 3.14159265F;
+            for (int i = 0; i < kTeeth; ++i) {
+                const float a0 = (static_cast<float>(i) * 2.0F * kPi) / static_cast<float>(kTeeth);
+                const auto pt = [](float r, float a) {
+                    return SkPoint{12.0F + r * std::cos(a), 12.0F + r * std::sin(a)};
+                };
+                if (i == 0) {
+                    pb.moveTo(pt(6.8F, a0));
+                } else {
+                    pb.lineTo(pt(6.8F, a0));
+                }
+                pb.lineTo(pt(9.4F, a0 + 0.16F));
+                pb.lineTo(pt(9.4F, a0 + 0.28F));
+                pb.lineTo(pt(6.8F, a0 + 0.50F));
+                pb.lineTo(pt(6.8F, a0 + 0.62F));
             }
-            pb.lineTo(pt(9.4F, a0 + 0.16F));
-            pb.lineTo(pt(9.4F, a0 + 0.28F));
-            pb.lineTo(pt(6.8F, a0 + 0.50F));
-            pb.lineTo(pt(6.8F, a0 + 0.62F));
-        }
-        pb.close();
-        canvas->drawPath(pb.detach(), stroke);
+            pb.close();
+            return pb.detach();
+        }();
+        canvas->drawPath(kGearPath, stroke);
         break;
     }
     case IconId::Search: {
@@ -176,28 +179,6 @@ void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color, float
         canvas->drawPath(pb.detach(), stroke);
         break;
     }
-    case IconId::CheckCircle: {
-        canvas->drawCircle(12.0F, 12.0F, 9.0F, stroke);
-        SkPathBuilder pb;
-        pb.moveTo(8.5F, 12.0F);
-        pb.lineTo(11.0F, 14.5F);
-        pb.lineTo(15.5F, 9.5F);
-        canvas->drawPath(pb.detach(), stroke);
-        break;
-    }
-    case IconId::AlertTriangle: {
-        SkPathBuilder pb;
-        pb.moveTo(12.0F, 3.0F);
-        pb.lineTo(21.0F, 19.5F);
-        pb.lineTo(3.0F, 19.5F);
-        pb.close();
-        pb.moveTo(12.0F, 9.0F);
-        pb.lineTo(12.0F, 14.0F);
-        pb.moveTo(12.0F, 17.0F);
-        pb.lineTo(12.0F, 17.2F);
-        canvas->drawPath(pb.detach(), stroke);
-        break;
-    }
     case IconId::Info: {
         canvas->drawCircle(12.0F, 12.0F, 9.0F, stroke);
         canvas->drawLine(12.0F, 11.0F, 12.0F, 16.5F, stroke);
@@ -212,26 +193,6 @@ void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color, float
         pb.lineTo(4.5F, 4.5F);
         pb.lineTo(15.0F, 4.5F);
         pb.lineTo(15.0F, 6.0F);
-        canvas->drawPath(pb.detach(), stroke);
-        break;
-    }
-    case IconId::ArrowUp: {
-        SkPathBuilder pb;
-        pb.moveTo(12.0F, 19.0F);
-        pb.lineTo(12.0F, 5.0F);
-        pb.moveTo(6.0F, 11.0F);
-        pb.lineTo(12.0F, 5.0F);
-        pb.lineTo(18.0F, 11.0F);
-        canvas->drawPath(pb.detach(), stroke);
-        break;
-    }
-    case IconId::ArrowDown: {
-        SkPathBuilder pb;
-        pb.moveTo(12.0F, 5.0F);
-        pb.lineTo(12.0F, 19.0F);
-        pb.moveTo(6.0F, 13.0F);
-        pb.lineTo(12.0F, 19.0F);
-        pb.lineTo(18.0F, 13.0F);
         canvas->drawPath(pb.detach(), stroke);
         break;
     }
@@ -284,6 +245,13 @@ void DrawIcon(SkCanvas* canvas, IconId id, SkRect bounds, ColorRgba color, float
         pb.lineTo(20.5F, 17.5F);
         pb.lineTo(20.5F, 20.5F);
         canvas->drawPath(pb.detach(), stroke);
+        break;
+    }
+    case IconId::Globe: {
+        canvas->drawCircle(12.0F, 12.0F, 9.0F, stroke);
+        canvas->drawOval(SkRect::MakeXYWH(7.8F, 3.0F, 8.4F, 18.0F), stroke);
+        canvas->drawLine(3.3F, 9.5F, 20.7F, 9.5F, stroke);
+        canvas->drawLine(3.3F, 14.5F, 20.7F, 14.5F, stroke);
         break;
     }
     case IconId::Pause: {

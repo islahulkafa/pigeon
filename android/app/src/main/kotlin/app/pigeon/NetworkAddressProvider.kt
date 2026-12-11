@@ -24,12 +24,6 @@ fun classifyInterfaceLabel(name: String): String? {
     }
 }
 
-fun formatFingerprintGroups(hex: String, maxChars: Int = 64): String {
-    val clean = hex.trim().take(maxChars)
-    if (clean.isEmpty()) return ""
-    return clean.chunked(4).joinToString(" ")
-}
-
 object NetworkAddressProvider {
     fun activeIpv4Endpoints(): List<LocalNetworkEndpoint> {
         val result = mutableListOf<LocalNetworkEndpoint>()

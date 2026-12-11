@@ -12,6 +12,8 @@ set(UNIT_TEST_SOURCES
     unit/test_pairing_code.cpp
     unit/test_qr_connect.cpp
     unit/test_ui_layout.cpp
+    unit/test_web_share.cpp
+    unit/test_resilience.cpp
 )
 
 add_executable(unit_tests ${UNIT_TEST_SOURCES})
@@ -19,7 +21,6 @@ target_link_libraries(unit_tests
     PRIVATE
         pigeon_core
         pigeon_ui_layout
-        yogacore
         pigeon_warnings
         pigeon_sanitizers
         GTest::gtest
@@ -38,6 +39,8 @@ set(INTEGRATION_TEST_SOURCES
     integration/test_secure_channel_loopback.cpp
     integration/test_transfer_loopback.cpp
     integration/test_session_two_nodes.cpp
+    integration/test_web_share_loopback.cpp
+    integration/test_transfer_resilience_loopback.cpp
 )
 
 add_executable(integration_tests ${INTEGRATION_TEST_SOURCES})

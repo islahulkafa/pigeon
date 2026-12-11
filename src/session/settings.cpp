@@ -1,6 +1,7 @@
 #include "session/settings.hpp"
 
-#include "platform/file.hpp"
+#include "core/encoding.hpp"
+#include "platform/file_io.hpp"
 
 #include <cstdlib>
 #include <format>
@@ -17,19 +18,6 @@
 #endif
 
 namespace pigeon {
-
-namespace {
-
-[[nodiscard]] std::string PathToUtf8(const std::filesystem::path& p) {
-    const auto u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-}
-
-[[nodiscard]] std::filesystem::path Utf8ToPath(std::string_view s) {
-    return std::filesystem::path(std::u8string(s.begin(), s.end()));
-}
-
-} // namespace
 
 std::filesystem::path SessionSettings::DefaultDataDir() {
 #ifdef _WIN32
@@ -107,24 +95,11 @@ Result<SessionSettings> LoadSettings(const std::filesystem::path& path) {
         return s;
     }
 
-    auto f = NativeFile::OpenReadOnly(path);
-    if (!f) {
-        return std::unexpected(f.error());
+    auto raw = ReadWholeFile(path, 65536U);
+    if (!raw) {
+        return std::unexpected(raw.error());
     }
-    auto sz = f->Size();
-    if (!sz || *sz > 65536U) {
-        return MakeError(ErrorCode::ParseError, "Settings file invalid size");
-    }
-    std::string text(static_cast<std::size_t>(*sz), '\0');
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        auto n = f->ReadAt(pos, std::span<std::byte>(reinterpret_cast<std::byte*>(text.data() + pos),
-                                                     text.size() - pos));
-        if (!n || *n == 0U) {
-            break;
-        }
-        pos += *n;
-    }
+    const std::string text(reinterpret_cast<const char*>(raw->data()), raw->size());
 
     std::istringstream iss(text);
     std::string line;
@@ -153,6 +128,12 @@ Result<SessionSettings> LoadSettings(const std::filesystem::path& path) {
             if (m <= 2UL) {
                 s.theme_mode = static_cast<ThemeMode>(m);
             }
+        } else if (key == "send_speed_limit_bps") {
+            s.send_speed_limit_bps = std::strtoull(std::string(val).c_str(), nullptr, 10);
+        } else if (key == "receive_speed_limit_bps") {
+            s.receive_speed_limit_bps = std::strtoull(std::string(val).c_str(), nullptr, 10);
+        } else if (key == "clipboard_sync_enabled") {
+            s.clipboard_sync_enabled = (val == "1" || val == "true");
         }
     }
     return s;
@@ -166,40 +147,19 @@ Result<void> SaveSettingsAtomic(const std::filesystem::path& path,
         "listen_port={}\n"
         "stay_discoverable={}\n"
         "auto_accept_trusted={}\n"
-        "theme_mode={}\n",
+        "theme_mode={}\n"
+        "send_speed_limit_bps={}\n"
+        "receive_speed_limit_bps={}\n"
+        "clipboard_sync_enabled={}\n",
         SanitizeDeviceName(settings.device_name), PathToUtf8(settings.download_dir),
         settings.listen_port, settings.stay_discoverable_in_tray ? 1 : 0,
-        settings.auto_accept_trusted ? 1 : 0, static_cast<int>(settings.theme_mode));
+        settings.auto_accept_trusted ? 1 : 0, static_cast<int>(settings.theme_mode),
+        settings.send_speed_limit_bps, settings.receive_speed_limit_bps,
+        settings.clipboard_sync_enabled ? 1 : 0);
 
-    auto tmp = path;
-    tmp += ".tmp";
-    {
-        auto f = NativeFile::CreateTruncated(tmp, true);
-        if (!f) {
-            return std::unexpected(f.error());
-        }
-        const auto bytes = std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(body.data()), body.size());
-        std::size_t written = 0;
-        while (written < bytes.size()) {
-            auto n = f->WriteAt(written, bytes.subspan(written));
-            if (!n) {
-                return std::unexpected(n.error());
-            }
-            written += *n;
-        }
-        if (auto fl = f->Flush(); !fl) {
-            return std::unexpected(fl.error());
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return MakeError(ErrorCode::IoError,
-                         std::format("Atomic rename of settings failed: {}", ec.message()));
-    }
-    return {};
+    return AtomicWriteFile(
+        path, std::span<const std::byte>(reinterpret_cast<const std::byte*>(body.data()),
+                                         body.size()));
 }
 
 } // namespace pigeon

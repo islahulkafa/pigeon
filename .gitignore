@@ -14,6 +14,7 @@ build-release/
 *.lib
 state/
 android/.gradle/
+android/.kotlin/
 android/local.properties
 android/.cxx/
 android/build/

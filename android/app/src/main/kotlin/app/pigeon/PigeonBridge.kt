@@ -1,10 +1,15 @@
 package app.pigeon
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,92 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import java.io.File
-
-data class PeerItem(
-    val fingerprint: String,
-    val name: String,
-    val platform: String,
-    val ip: String,
-    val port: Int,
-    val manual: Boolean,
-    val trusted: Boolean,
-)
-
-data class TransferItem(
-    val id: Long,
-    val direction: Int,
-    val peerName: String,
-    val status: Int,
-    val currentFile: String,
-    val fileCount: Int,
-    val bytesTransferred: Long,
-    val totalBytes: Long,
-    val speedBps: Long,
-    val isText: Boolean,
-    val textContent: String,
-    val primaryPath: String,
-    val error: String,
-    val etaSeconds: Long = -1L,
-    val retryAttempt: Int = 0,
-    val canRetry: Boolean = false,
-    val canPause: Boolean = false,
-    val canResume: Boolean = false,
-)
-
-data class PendingFileItem(
-    val path: String,
-    val size: Long,
-)
-
-data class PendingRequestItem(
-    val requestId: Long,
-    val isPair: Boolean,
-    val isText: Boolean,
-    val trusted: Boolean,
-    val peerName: String,
-    val fingerprint: String,
-    val pairingCode: String,
-    val textContent: String,
-    val fileCount: Int,
-    val totalBytes: Long,
-    val files: List<PendingFileItem>,
-)
-
-data class HistoryItem(
-    val id: Long,
-    val direction: Int,
-    val peerName: String,
-    val fileCount: Int,
-    val totalBytes: Long,
-    val status: Int,
-    val isText: Boolean,
-    val textContent: String,
-    val primaryPath: String,
-    val error: String,
-)
-
-data class TrustedItem(
-    val fingerprint: String,
-    val name: String,
-)
-
-data class PigeonUiSnapshot(
-    val deviceName: String = Build.MODEL,
-    val fingerprint: String = "",
-    val tcpPort: Int = 0,
-    val discoverable: Boolean = true,
-    val autoAcceptTrusted: Boolean = true,
-    val autoCopySeq: Long = 0L,
-    val autoCopyText: String = "",
-    val running: Boolean = false,
-    val peers: List<PeerItem> = emptyList(),
-    val transfers: List<TransferItem> = emptyList(),
-    val pendingRequests: List<PendingRequestItem> = emptyList(),
-    val history: List<HistoryItem> = emptyList(),
-    val trustedDevices: List<TrustedItem> = emptyList(),
-)
 
 object PigeonBridge {
     init {
@@ -118,14 +38,31 @@ object PigeonBridge {
     private val _backgroundDiscoverable = MutableStateFlow(false)
     val backgroundDiscoverable: StateFlow<Boolean> = _backgroundDiscoverable.asStateFlow()
 
+    private val _webShareState = MutableStateFlow(WebShareUiState())
+    val webShareState: StateFlow<WebShareUiState> = _webShareState.asStateFlow()
+
+    private val _restoredSends = MutableStateFlow<List<PersistedAndroidSend>>(emptyList())
+    val restoredSends: StateFlow<List<PersistedAndroidSend>> = _restoredSends.asStateFlow()
+
+    private val _partialCacheInfo = MutableStateFlow(PartialCacheInfo())
+    val partialCacheInfo: StateFlow<PartialCacheInfo> = _partialCacheInfo.asStateFlow()
+
+    private val webUploadSinks = mutableMapOf<Int, PendingMediaEntry>()
+
     private var started = false
     private var appContext: Context? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val activeMediaSinks = mutableMapOf<Long, List<PendingMediaEntry>>()
     private val autoAcceptedIds = mutableSetOf<Long>()
+    private val notifiedRequestIds = mutableSetOf<Long>()
     private val trackedActiveIds = mutableSetOf<Long>()
     @Volatile
     private var lastHasActiveTransfer = false
+    @Volatile
+    private var lastAppliedClipSeq = 0L
+    @Volatile
+    private var lastAppliedClipHash = ""
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private data class OutboundRetrySpec(
         val peer: PeerItem,
@@ -155,8 +92,22 @@ object PigeonBridge {
             val ok = nativeStart(dataDir.absolutePath, dlDir.absolutePath, Build.MODEL, useMediaStore)
             if (ok) {
                 started = true
+                _restoredSends.value = PendingQueueStore.loadValid(context.applicationContext)
+                _partialCacheInfo.value = MediaStoreSink.inspectPartialCache(context.applicationContext)
                 refreshSnapshot()
             }
+        }
+    }
+
+    fun ensureStartedAsync(context: Context, onReady: () -> Unit = {}) {
+        val appCtx = context.applicationContext
+        if (started) {
+            onReady()
+            return
+        }
+        ioScope.launch {
+            ensureStarted(appCtx)
+            mainHandler.post(onReady)
         }
     }
 
@@ -193,6 +144,21 @@ object PigeonBridge {
             synchronized(outboundSources) {
                 outboundSources[id] = OutboundRetrySpec(peer = peer, uris = uris)
             }
+            PendingQueueStore.upsert(
+                context.applicationContext,
+                PersistedAndroidSend(
+                    id = id,
+                    peerName = peer.name,
+                    peerFingerprint = peer.fingerprint,
+                    lastIp = peer.ip,
+                    lastPort = peer.port,
+                    uris = uris.map { it.toString() },
+                    isFolderTree = false,
+                    fileCount = opened.size,
+                    totalBytes = sizes.sum(),
+                    createdAtMs = System.currentTimeMillis(),
+                ),
+            )
         }
         return id
     }
@@ -213,6 +179,21 @@ object PigeonBridge {
                 synchronized(outboundSources) {
                     outboundSources[id] = OutboundRetrySpec(peer = peer, treeUri = treeUri)
                 }
+                PendingQueueStore.upsert(
+                    appCtx,
+                    PersistedAndroidSend(
+                        id = id,
+                        peerName = peer.name,
+                        peerFingerprint = peer.fingerprint,
+                        lastIp = peer.ip,
+                        lastPort = peer.port,
+                        uris = listOf(treeUri.toString()),
+                        isFolderTree = true,
+                        fileCount = opened.size,
+                        totalBytes = sizes.sum(),
+                        createdAtMs = System.currentTimeMillis(),
+                    ),
+                )
             }
             onComplete(id >= 0L)
         }
@@ -237,30 +218,115 @@ object PigeonBridge {
         return nativeSendText(peer.ip, peer.port, peer.fingerprint, peer.name, text)
     }
 
+    fun sendUrisToPeers(context: Context, peers: List<PeerItem>, uris: List<Uri>) {
+        if (peers.isEmpty() || uris.isEmpty()) return
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            for (peer in peers) {
+                sendUris(appCtx, peer, uris)
+            }
+        }
+    }
+
+    fun sendFolderTreeToPeers(
+        context: Context,
+        peers: List<PeerItem>,
+        treeUri: Uri,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        if (peers.isEmpty()) {
+            onComplete(false)
+            return
+        }
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            var anyOk = false
+            for (peer in peers) {
+                val opened = MediaStoreSink.openFolderTreeSources(appCtx, treeUri)
+                if (opened.isEmpty()) continue
+                val fds = opened.map { it.fd }.toIntArray()
+                val names = opened.map { it.name }.toTypedArray()
+                val sizes = opened.map { it.size }.toLongArray()
+                val id = nativeSendFds(peer.ip, peer.port, peer.fingerprint, peer.name, fds, names, sizes)
+                if (id >= 0L) {
+                    anyOk = true
+                    synchronized(outboundSources) {
+                        outboundSources[id] = OutboundRetrySpec(peer = peer, treeUri = treeUri)
+                    }
+                    PendingQueueStore.upsert(
+                        appCtx,
+                        PersistedAndroidSend(
+                            id = id,
+                            peerName = peer.name,
+                            peerFingerprint = peer.fingerprint,
+                            lastIp = peer.ip,
+                            lastPort = peer.port,
+                            uris = listOf(treeUri.toString()),
+                            isFolderTree = true,
+                            fileCount = opened.size,
+                            totalBytes = sizes.sum(),
+                            createdAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            onComplete(anyOk)
+        }
+    }
+
+    fun sendTextToPeers(peers: List<PeerItem>, text: String) {
+        if (peers.isEmpty()) return
+        ioScope.launch {
+            for (peer in peers) {
+                sendText(peer, text)
+            }
+        }
+    }
+
+    fun pushClipboardFromDevice(context: Context): Int {
+        if (!_snapshot.value.clipboardSyncEnabled) return 0
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return 0
+        val clip = cm.primaryClip ?: return 0
+        if (clip.itemCount <= 0) return 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val sensitive = clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+            if (sensitive) return 0
+        }
+        val text = clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > 60 * 1024) return 0
+        val hash = sha256Hex(text)
+        if (hash == lastAppliedClipHash) return 0
+        lastAppliedClipHash = hash
+        return nativeBroadcastClipboard(text)
+    }
+
     fun respondTransfer(context: Context, req: PendingRequestItem, accept: Boolean) {
-        if (!accept) {
-            nativeRespondTransfer(req.requestId, false, IntArray(0), emptyArray())
-            return
-        }
-        if (req.isText) {
-            nativeRespondTransfer(req.requestId, true, IntArray(0), emptyArray())
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val entries = MediaStoreSink.openMediaStoreSinks(context, req.fingerprint, req.files)
-            if (entries.size != req.files.size) {
-                MediaStoreSink.abortEntries(context, entries)
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            if (!accept) {
                 nativeRespondTransfer(req.requestId, false, IntArray(0), emptyArray())
-                return
+                return@launch
             }
-            synchronized(activeMediaSinks) {
-                activeMediaSinks[req.requestId] = entries
+            if (req.isText) {
+                nativeRespondTransfer(req.requestId, true, IntArray(0), emptyArray())
+                return@launch
             }
-            val fds = entries.map { it.fd }.toIntArray()
-            val paths = entries.map { it.displayPath }.toTypedArray()
-            nativeRespondTransfer(req.requestId, true, fds, paths)
-        } else {
-            nativeRespondTransfer(req.requestId, true, IntArray(0), emptyArray())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val entries = MediaStoreSink.openMediaStoreSinks(appCtx, req.fingerprint, req.files)
+                if (entries.size != req.files.size) {
+                    MediaStoreSink.abortEntries(appCtx, entries)
+                    nativeRespondTransfer(req.requestId, false, IntArray(0), emptyArray())
+                    return@launch
+                }
+                synchronized(activeMediaSinks) {
+                    activeMediaSinks[req.requestId] = entries
+                }
+                val fds = entries.map { it.fd }.toIntArray()
+                val paths = entries.map { it.displayPath }.toTypedArray()
+                nativeRespondTransfer(req.requestId, true, fds, paths)
+            } else {
+                nativeRespondTransfer(req.requestId, true, IntArray(0), emptyArray())
+            }
         }
     }
 
@@ -298,10 +364,115 @@ object PigeonBridge {
         return Result.success(name)
     }
     fun setDiscoverable(enabled: Boolean) = nativeSetDiscoverable(enabled)
-    fun updateSettings(deviceName: String, autoAcceptTrusted: Boolean) =
-        nativeUpdateSettings(deviceName, autoAcceptTrusted)
+    fun updateSettings(
+        deviceName: String,
+        autoAcceptTrusted: Boolean,
+        clipboardSyncEnabled: Boolean = false,
+        sendSpeedLimitBps: Long = 0L,
+        receiveSpeedLimitBps: Long = 0L,
+    ) = nativeUpdateSettings(
+        deviceName,
+        autoAcceptTrusted,
+        clipboardSyncEnabled,
+        sendSpeedLimitBps,
+        receiveSpeedLimitBps,
+    )
+    fun clearPartialCache(context: Context) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            MediaStoreSink.clearPartialCache(appCtx)
+            nativeClearPartialCache()
+            _partialCacheInfo.value = MediaStoreSink.inspectPartialCache(appCtx)
+        }
+    }
+    fun refreshPartialCacheInfo(context: Context) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            _partialCacheInfo.value = MediaStoreSink.inspectPartialCache(appCtx)
+        }
+    }
+    fun resumeRestoredSend(context: Context, item: PersistedAndroidSend) {
+        val appCtx = context.applicationContext
+        PendingQueueStore.remove(appCtx, item.id)
+        _restoredSends.value = _restoredSends.value.filterNot { it.id == item.id }
+        val resolvedPeer = _snapshot.value.peers.firstOrNull {
+            item.peerFingerprint.isNotEmpty() && it.fingerprint == item.peerFingerprint
+        } ?: PeerItem(
+            fingerprint = item.peerFingerprint,
+            name = item.peerName,
+            platform = "",
+            ip = item.lastIp,
+            port = item.lastPort,
+            manual = false,
+            trusted = false,
+        )
+        if (item.isFolderTree) {
+            val treeUri = runCatching { Uri.parse(item.uris.first()) }.getOrNull() ?: return
+            sendFolderTree(appCtx, resolvedPeer, treeUri)
+        } else {
+            val uris = item.uris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+            if (uris.isNotEmpty()) {
+                ioScope.launch { sendUris(appCtx, resolvedPeer, uris) }
+            }
+        }
+    }
+    fun dismissRestoredSend(context: Context, id: Long) {
+        PendingQueueStore.remove(context.applicationContext, id)
+        _restoredSends.value = _restoredSends.value.filterNot { it.id == id }
+    }
     fun refreshDiscovery() = nativeRefreshDiscovery()
     fun clearHistory() = nativeClearHistory()
+
+    fun startWebShareSend(context: Context, uris: List<Uri>, requirePin: Boolean, onDone: (Boolean) -> Unit = {}) {
+        val appCtx = context.applicationContext
+        ioScope.launch {
+            val opened = MediaStoreSink.openReadSources(appCtx, uris)
+            if (opened.isEmpty()) {
+                onDone(false)
+                return@launch
+            }
+            val fds = opened.map { it.fd }.toIntArray()
+            val names = opened.map { it.name }.toTypedArray()
+            val sizes = opened.map { it.size }.toLongArray()
+            val ok = nativeStartWebShareSend(fds, names, sizes, requirePin)
+            onDone(ok)
+        }
+    }
+
+    fun startWebShareReceive(requirePin: Boolean): Boolean = nativeStartWebShareReceive(requirePin)
+
+    fun stopWebShare() = nativeStopWebShare()
+
+    @Suppress("unused")
+    fun onNativeWebShareChanged() {
+        val parsed = parseWebShareStatusJson(nativeWebShareStatusJson()) ?: return
+        _webShareState.value = parsed
+    }
+
+    @Suppress("unused")
+    fun openWebUploadSink(filename: String): Int {
+        val ctx = appContext ?: return -1
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
+        val entry = MediaStoreSink.openSingleWebUploadSink(ctx, filename) ?: return -1
+        synchronized(webUploadSinks) {
+            webUploadSinks[entry.fd] = entry
+        }
+        return entry.fd
+    }
+
+    @Suppress("unused")
+    fun commitWebUploadSink(fdKey: Int) {
+        val ctx = appContext ?: return
+        val entry = synchronized(webUploadSinks) { webUploadSinks.remove(fdKey) } ?: return
+        MediaStoreSink.commitSingleEntry(ctx, entry)
+    }
+
+    @Suppress("unused")
+    fun abortWebUploadSink(fdKey: Int) {
+        val ctx = appContext ?: return
+        val entry = synchronized(webUploadSinks) { webUploadSinks.remove(fdKey) } ?: return
+        MediaStoreSink.abortSingleEntry(ctx, entry)
+    }
 
     // Called from C++ session thread via JNI
     @Suppress("unused")
@@ -314,10 +485,23 @@ object PigeonBridge {
         if (raw.length <= 2) {
             return
         }
-        val parsed = parseSnapshotJson(raw)
+        val parsed = parseSnapshotJson(raw) { txId ->
+            synchronized(outboundSources) { outboundSources.containsKey(txId) }
+        }
         _snapshot.value = parsed
 
         val ctx = appContext ?: return
+        if (parsed.clipboardSyncSeq > lastAppliedClipSeq) {
+            lastAppliedClipSeq = parsed.clipboardSyncSeq
+            if (parsed.clipboardSyncText.isNotEmpty()) {
+                lastAppliedClipHash = sha256Hex(parsed.clipboardSyncText)
+                val clipText = parsed.clipboardSyncText
+                mainHandler.post {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Pigeon Sync", clipText))
+                }
+            }
+        }
         for (tx in parsed.transfers) {
             if (tx.status == 0 || tx.status == 1) {
                 synchronized(trackedActiveIds) { trackedActiveIds.add(tx.id) }
@@ -326,14 +510,23 @@ object PigeonBridge {
                 if (wasActive) {
                     ReceiveService.postResultNotification(ctx, tx)
                 }
+                if (tx.direction == 0 && tx.status == 2) {
+                    PendingQueueStore.remove(ctx, tx.id)
+                }
             } else {
                 synchronized(trackedActiveIds) { trackedActiveIds.remove(tx.id) }
+                if (tx.direction == 0 && (tx.status == 3 || tx.status == 4)) {
+                    PendingQueueStore.remove(ctx, tx.id)
+                }
             }
         }
         val hasActiveTransfer = parsed.transfers.any { it.status == 0 || it.status == 1 }
         if (hasActiveTransfer != lastHasActiveTransfer) {
             lastHasActiveTransfer = hasActiveTransfer
             ReceiveService.syncTransferState(ctx, hasActiveTransfer)
+            if (!hasActiveTransfer) {
+                refreshPartialCacheInfo(ctx)
+            }
         }
         // Finalize or clean up MediaStore entries once transfers finish
         synchronized(activeMediaSinks) {
@@ -362,6 +555,10 @@ object PigeonBridge {
         }
 
         // Auto-accept trusted incoming requests when using MediaStore sinks
+        val activeRequestIds = parsed.pendingRequests.mapTo(HashSet()) { it.requestId }
+        synchronized(notifiedRequestIds) {
+            notifiedRequestIds.retainAll(activeRequestIds)
+        }
         for (req in parsed.pendingRequests) {
             val shouldAutoAccept = synchronized(autoAcceptedIds) {
                 !req.isPair && req.trusted && autoAcceptedIds.add(req.requestId)
@@ -369,7 +566,10 @@ object PigeonBridge {
             if (shouldAutoAccept) {
                 respondTransfer(ctx, req, true)
             } else if (!req.isPair && !req.trusted && _backgroundDiscoverable.value) {
-                ReceiveService.postIncomingNotification(ctx, req)
+                val shouldNotify = synchronized(notifiedRequestIds) { notifiedRequestIds.add(req.requestId) }
+                if (shouldNotify) {
+                    ReceiveService.postIncomingNotification(ctx, req)
+                }
             }
         }
     }
@@ -441,142 +641,24 @@ object PigeonBridge {
         fingerprintHex: String,
     ): String
     private external fun nativeSetDiscoverable(enabled: Boolean)
-    private external fun nativeUpdateSettings(deviceName: String, autoAcceptTrusted: Boolean)
+    private external fun nativeUpdateSettings(
+        deviceName: String,
+        autoAcceptTrusted: Boolean,
+        clipboardSyncEnabled: Boolean,
+        sendSpeedLimitBps: Long,
+        receiveSpeedLimitBps: Long,
+    )
+    private external fun nativeBroadcastClipboard(text: String): Int
+    private external fun nativeClearPartialCache()
     private external fun nativeRefreshDiscovery()
     private external fun nativeClearHistory()
-
-    private fun parseSnapshotJson(raw: String): PigeonUiSnapshot {
-        val obj = JSONObject(raw)
-        val peersArr = obj.optJSONArray("peers")
-        val peers = buildList {
-            if (peersArr != null) {
-                for (i in 0 until peersArr.length()) {
-                    val p = peersArr.getJSONObject(i)
-                    add(
-                        PeerItem(
-                            fingerprint = p.optString("fingerprint"),
-                            name = p.optString("name"),
-                            platform = p.optString("platform"),
-                            ip = p.optString("ip"),
-                            port = p.optInt("port"),
-                            manual = p.optBoolean("manual"),
-                            trusted = p.optBoolean("trusted"),
-                        )
-                    )
-                }
-            }
-        }
-        val txArr = obj.optJSONArray("transfers")
-        val transfers = buildList {
-            if (txArr != null) {
-                for (i in 0 until txArr.length()) {
-                    val t = txArr.getJSONObject(i)
-                    val txId = t.optLong("id")
-                    val direction = t.optInt("direction")
-                    val status = t.optInt("status")
-                    val hasLocalRetry = synchronized(outboundSources) { outboundSources.containsKey(txId) }
-                    add(
-                        TransferItem(
-                            id = txId,
-                            direction = direction,
-                            peerName = t.optString("peerName"),
-                            status = status,
-                            currentFile = t.optString("currentFile"),
-                            fileCount = t.optInt("fileCount"),
-                            bytesTransferred = t.optLong("bytesTransferred"),
-                            totalBytes = t.optLong("totalBytes"),
-                            speedBps = t.optLong("speedBps"),
-                            isText = t.optBoolean("isText"),
-                            textContent = t.optString("textContent"),
-                            primaryPath = t.optString("primaryPath"),
-                            error = t.optString("error"),
-                            etaSeconds = t.optLong("etaSeconds", -1L),
-                            retryAttempt = t.optInt("retryAttempt", 0),
-                            canRetry = t.optBoolean("canRetry", false) || (direction == 0 && status == 5 && hasLocalRetry),
-                            canPause = t.optBoolean("canPause", false),
-                            canResume = t.optBoolean("canResume", false),
-                        )
-                    )
-                }
-            }
-        }
-        val reqArr = obj.optJSONArray("pendingRequests")
-        val pending = buildList {
-            if (reqArr != null) {
-                for (i in 0 until reqArr.length()) {
-                    val r = reqArr.getJSONObject(i)
-                    val fArr = r.optJSONArray("files")
-                    val files = buildList {
-                        if (fArr != null) {
-                            for (j in 0 until fArr.length()) {
-                                val f = fArr.getJSONObject(j)
-                                add(PendingFileItem(f.optString("path"), f.optLong("size")))
-                            }
-                        }
-                    }
-                    add(
-                        PendingRequestItem(
-                            requestId = r.optLong("requestId"),
-                            isPair = r.optBoolean("isPair"),
-                            isText = r.optBoolean("isText"),
-                            trusted = r.optBoolean("trusted"),
-                            peerName = r.optString("peerName"),
-                            fingerprint = r.optString("fingerprint"),
-                            pairingCode = r.optString("pairingCode"),
-                            textContent = r.optString("textContent"),
-                            fileCount = r.optInt("fileCount"),
-                            totalBytes = r.optLong("totalBytes"),
-                            files = files,
-                        )
-                    )
-                }
-            }
-        }
-        val histArr = obj.optJSONArray("history")
-        val history = buildList {
-            if (histArr != null) {
-                for (i in 0 until histArr.length()) {
-                    val h = histArr.getJSONObject(i)
-                    add(
-                        HistoryItem(
-                            id = h.optLong("id"),
-                            direction = h.optInt("direction"),
-                            peerName = h.optString("peerName"),
-                            fileCount = h.optInt("fileCount"),
-                            totalBytes = h.optLong("totalBytes"),
-                            status = h.optInt("status"),
-                            isText = h.optBoolean("isText"),
-                            textContent = h.optString("textContent"),
-                            primaryPath = h.optString("primaryPath"),
-                            error = h.optString("error"),
-                        )
-                    )
-                }
-            }
-        }
-        val trustArr = obj.optJSONArray("trustedDevices")
-        val trusted = buildList {
-            if (trustArr != null) {
-                for (i in 0 until trustArr.length()) {
-                    val d = trustArr.getJSONObject(i)
-                    add(TrustedItem(d.optString("fingerprint"), d.optString("name")))
-                }
-            }
-        }
-        return PigeonUiSnapshot(
-            deviceName = obj.optString("deviceName", Build.MODEL),
-            fingerprint = obj.optString("fingerprint"),
-            tcpPort = obj.optInt("tcpPort"),
-            discoverable = obj.optBoolean("discoverable", true),
-            autoAcceptTrusted = obj.optBoolean("autoAcceptTrusted", true),
-            autoCopySeq = obj.optLong("autoCopySeq", 0L),
-            autoCopyText = obj.optString("autoCopyText", ""),
-            running = obj.optBoolean("running", false),
-            peers = peers,
-            transfers = transfers,
-            pendingRequests = pending,
-            history = history,
-            trustedDevices = trusted,
-        )
-    }
+    private external fun nativeStartWebShareSend(
+        fds: IntArray,
+        names: Array<String>,
+        sizes: LongArray,
+        requirePin: Boolean,
+    ): Boolean
+    private external fun nativeStartWebShareReceive(requirePin: Boolean): Boolean
+    private external fun nativeStopWebShare()
+    private external fun nativeWebShareStatusJson(): String
 }

@@ -6,7 +6,7 @@ Cross-platform offline LAN file sharing for Windows and Android. No internet acc
 
 - **Shared C++23 Core**: Discovery, Noise XX encryption, transfer engine, path sanitization, and trust store live once in `pigeon_core` (Clang/LLVM on Windows, Android NDK 29 via JNI on Android).
 - **End-to-End Encrypted**: `Noise_XX_25519_ChaChaPoly_SHA256` handshake with per-device static X25519 identity keys, explicit accept prompts, and optional 6-digit pairing codes for trusted auto-accept.
-- **Native Windows Desktop UI**: Direct3D 12 + Skia (`SK_GANESH`, `SK_DIRECT3D`) + Yoga Flexbox classic layout with drag-and-drop onto device rows, system tray discoverability, and Dark/Light themes.
+- **Native Windows Desktop UI**: Direct3D 12 + Skia (`SK_GANESH`, `SK_DIRECT3D`) with headless rect layout (`pigeon_ui_layout`), drag-and-drop onto device rows, system tray discoverability, and Dark/Light themes.
 - **Native Android App**: Kotlin + Jetpack Compose shell (`minSdk 26`) with Android Share Sheet integration, MediaStore `Downloads/Pigeon` saving, foreground service toggle, and heads-up Accept/Decline notifications.
 
 ## Quickstart
@@ -27,7 +27,7 @@ Build and run Android:
 
 ```powershell
 cd android
-.\gradlew.bat assembleDebug testDebugUnitTest
+.\gradlew.bat assembleDebug assembleRelease testDebugUnitTest
 cd ..
 android run --apks=android/app/build/outputs/apk/debug/app-debug.apk
 ```

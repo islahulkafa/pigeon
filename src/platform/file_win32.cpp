@@ -53,7 +53,7 @@ Result<NativeFile> NativeFile::OpenReadWrite(const std::filesystem::path& path,
     const std::wstring wpath = path.wstring();
     const HANDLE h =
         CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return MakeError(ErrorCode::IoError,
                          std::format("CreateFileW(RW) failed (Win32 {})", GetLastError()));

@@ -347,6 +347,31 @@ Sha256Digest Sha256::Finalize() noexcept {
     return digest;
 }
 
+Sha256State Sha256::SaveState() const noexcept {
+    Sha256State out{};
+    out.state = state_;
+    out.buffer = buffer_;
+    out.buffer_len = static_cast<std::uint8_t>(buffer_len_);
+    out.total_bytes = total_bytes_;
+    return out;
+}
+
+bool Sha256::RestoreState(const Sha256State& saved) noexcept {
+    if (saved.buffer_len >= kBlockSize) {
+        return false;
+    }
+    state_ = saved.state;
+    buffer_ = saved.buffer;
+    buffer_len_ = saved.buffer_len;
+    total_bytes_ = saved.total_bytes;
+    return true;
+}
+
+Sha256Digest Sha256::CurrentDigest() const noexcept {
+    Sha256 copy = *this;
+    return copy.Finalize();
+}
+
 Sha256Digest ComputeSha256(std::span<const std::uint8_t> data) noexcept {
     Sha256 hasher;
     hasher.Update(data);

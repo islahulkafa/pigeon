@@ -21,9 +21,12 @@ struct SessionSettings {
     DevicePlatform platform{DevicePlatform::Windows};
     bool stay_discoverable_in_tray{true};
     bool auto_accept_trusted{true};
+    bool clipboard_sync_enabled{false};
     bool require_external_sinks{false};
     bool loopback_only{false};
     ThemeMode theme_mode{ThemeMode::System};
+    std::uint64_t send_speed_limit_bps{0};
+    std::uint64_t receive_speed_limit_bps{0};
 
     [[nodiscard]] static SessionSettings Default();
     [[nodiscard]] static std::filesystem::path DefaultDataDir();

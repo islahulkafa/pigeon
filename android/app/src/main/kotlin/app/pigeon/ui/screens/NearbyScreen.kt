@@ -1,8 +1,10 @@
 package app.pigeon.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -25,6 +29,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import app.pigeon.LocalNetworkEndpoint
 import app.pigeon.PeerItem
 import app.pigeon.PigeonUiSnapshot
+import app.pigeon.formatCount
 import app.pigeon.ui.components.LiveStatusDot
 import app.pigeon.ui.components.PigeonPrimaryButton
 import app.pigeon.ui.components.PigeonSecondaryButton
@@ -44,6 +53,7 @@ import app.pigeon.ui.icons.PigeonIcons
 import app.pigeon.ui.theme.MonoTextStyle
 import app.pigeon.ui.theme.PigeonPalette
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NearbyScreen(
     snap: PigeonUiSnapshot,
@@ -52,20 +62,31 @@ fun NearbyScreen(
     hasPendingShareText: Boolean,
     onClearPendingShare: () -> Unit,
     onCopyEndpoint: (String) -> Unit,
+    onPushClipboard: () -> Unit = {},
     onAddByIp: () -> Unit,
     onRefresh: () -> Unit,
     onSend: (PeerItem) -> Unit,
+    onSendMultiple: (List<PeerItem>) -> Unit = {},
     onPair: (PeerItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = PigeonPalette.current
+    var selectedFps by remember { mutableStateOf(setOf<String>()) }
+    var multiSelectMode by remember { mutableStateOf(false) }
+    val selectedPeers = snap.peers.filter { it.fingerprint in selectedFps }
+    val hasTrustedOnline = snap.peers.any { it.trusted }
+
+    fun toggleSelection(fp: String) {
+        selectedFps = if (fp in selectedFps) selectedFps - fp else selectedFps + fp
+        if (selectedFps.isEmpty()) multiSelectMode = false
+    }
     val primaryEp = localEndpoints.firstOrNull()
     val addressText = if (primaryEp != null && snap.tcpPort > 0) {
         "${primaryEp.label}  ${primaryEp.ip}:${snap.tcpPort}"
     } else if (snap.tcpPort > 0) {
         "Port ${snap.tcpPort}"
     } else {
-        "Starting listener"
+        "Starting..."
     }
     val copyPayload = if (primaryEp != null && snap.tcpPort > 0) {
         "${primaryEp.ip}:${snap.tcpPort}"
@@ -99,7 +120,7 @@ fun NearbyScreen(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (snap.discoverable) "Discoverable on local network" else "Hidden from discovery",
+                            text = if (snap.discoverable) "Discoverable" else "Hidden",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                         )
@@ -151,6 +172,61 @@ fun NearbyScreen(
                         )
                     }
                 }
+                if (snap.clipboardSyncEnabled && hasTrustedOnline) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        PigeonSecondaryButton(
+                            text = "Push clipboard",
+                            onClick = onPushClipboard,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (multiSelectMode) {
+            item(key = "multi_bar") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.accentMuted,
+                    border = BorderStroke(1.dp, palette.accent),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${formatCount(selectedPeers.size, "device")} selected",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            selectedFps = emptySet()
+                            multiSelectMode = false
+                        }) {
+                            Text("Cancel", color = palette.textSecondary)
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        PigeonPrimaryButton(
+                            text = if (selectedPeers.size > 1) "Send to ${selectedPeers.size}" else "Send",
+                            enabled = selectedPeers.isNotEmpty(),
+                            onClick = {
+                                val targets = selectedPeers
+                                selectedFps = emptySet()
+                                multiSelectMode = false
+                                onSendMultiple(targets)
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -171,9 +247,9 @@ fun NearbyScreen(
                     ) {
                         Text(
                             text = if (hasPendingShareText) {
-                                "Text ready to send — choose a device"
+                                "Text ready — choose device"
                             } else {
-                                "$pendingShareCount item(s) ready — choose a device"
+                                "${formatCount(pendingShareCount, "item")} ready — choose device"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textPrimary,
@@ -189,10 +265,22 @@ fun NearbyScreen(
 
         item(key = "peers_header") {
             Spacer(Modifier.height(4.dp))
-            SectionHeaderRow(
-                title = "Nearby devices",
-                trailing = if (snap.peers.isNotEmpty()) "${snap.peers.size}" else null,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SectionHeaderRow(
+                    title = "Nearby devices",
+                    trailing = if (snap.peers.isNotEmpty()) "${snap.peers.size}" else null,
+                    modifier = Modifier.weight(1f),
+                )
+                if (snap.peers.size > 1 && !multiSelectMode) {
+                    TextButton(onClick = { multiSelectMode = true }) {
+                        Text("Select", color = palette.accent)
+                    }
+                }
+            }
         }
 
         if (snap.peers.isEmpty()) {
@@ -205,19 +293,13 @@ fun NearbyScreen(
                         RouteEmptyDiagram()
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            text = "Listening for nearby devices",
+                            text = "No devices found",
                             style = MaterialTheme.typography.titleMedium,
                             color = palette.textPrimary,
                         )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Keep both devices on the same Wi-Fi or USB tethering network, or add by address.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textSecondary,
-                        )
                         Spacer(Modifier.height(16.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            PigeonSecondaryButton(text = "Add by IP", onClick = onAddByIp)
+                            PigeonSecondaryButton(text = "Add IP", onClick = onAddByIp)
                             PigeonPrimaryButton(text = "Refresh", onClick = onRefresh)
                         }
                     }
@@ -225,9 +307,16 @@ fun NearbyScreen(
             }
         } else {
             items(snap.peers, key = { "${it.fingerprint}_${it.ip}:${it.port}" }) { peer ->
+                val isChecked = peer.fingerprint in selectedFps
                 PeerCard(
                     peer = peer,
                     hasPendingShare = pendingShareCount > 0 || hasPendingShareText,
+                    multiSelectMode = multiSelectMode,
+                    checked = isChecked,
+                    onToggleSelect = {
+                        multiSelectMode = true
+                        toggleSelection(peer.fingerprint)
+                    },
                     onSend = { onSend(peer) },
                     onPair = { onPair(peer) },
                 )
@@ -236,10 +325,14 @@ fun NearbyScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PeerCard(
     peer: PeerItem,
     hasPendingShare: Boolean,
+    multiSelectMode: Boolean = false,
+    checked: Boolean = false,
+    onToggleSelect: () -> Unit = {},
     onSend: () -> Unit,
     onPair: () -> Unit,
 ) {
@@ -249,11 +342,27 @@ private fun PeerCard(
         peer.platform.equals("macOS", ignoreCase = true) ||
         peer.platform.equals("Linux", ignoreCase = true)
 
-    PigeonSurfaceCard(contentPadding = 16.dp) {
+    PigeonSurfaceCard(
+        contentPadding = 16.dp,
+        modifier = Modifier.combinedClickable(
+            onClick = {
+                if (multiSelectMode) onToggleSelect()
+            },
+            onLongClick = onToggleSelect,
+        ),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (multiSelectMode) {
+                Checkbox(
+                    checked = checked,
+                    onCheckedChange = { onToggleSelect() },
+                    colors = CheckboxDefaults.colors(checkedColor = palette.accent),
+                )
+                Spacer(Modifier.width(4.dp))
+            }
             Box(
                 modifier = Modifier
                     .size(40.dp)
@@ -304,14 +413,16 @@ private fun PeerCard(
 
             Spacer(Modifier.width(12.dp))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!peer.trusted && !hasPendingShare) {
-                    PigeonSecondaryButton(text = "Pair", onClick = onPair)
+            if (!multiSelectMode) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!peer.trusted && !hasPendingShare) {
+                        PigeonSecondaryButton(text = "Pair", onClick = onPair)
+                    }
+                    PigeonPrimaryButton(
+                        text = if (hasPendingShare) "Send here" else "Send",
+                        onClick = onSend,
+                    )
                 }
-                PigeonPrimaryButton(
-                    text = if (hasPendingShare) "Send here" else "Send",
-                    onClick = onSend,
-                )
             }
         }
     }

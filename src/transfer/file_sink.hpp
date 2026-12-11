@@ -28,10 +28,19 @@ public:
         (void)offset;
         return {};
     }
+    [[nodiscard]] virtual Result<void> TruncateTo(std::uint64_t size) {
+        (void)size;
+        return {};
+    }
     [[nodiscard]] virtual Result<void> Write(std::span<const std::byte> data) = 0;
     [[nodiscard]] virtual Result<std::filesystem::path> Commit() = 0;
     virtual void PreserveForResume() noexcept { Abort(); }
     virtual void Abort() noexcept = 0;
+};
+
+struct PartialCacheStats {
+    std::size_t file_count{0};
+    std::uint64_t total_bytes{0};
 };
 
 [[nodiscard]] std::string ComputeResumeKeyHex(const Fingerprint& sender_fp,
@@ -39,6 +48,8 @@ public:
                                               std::uint64_t size);
 void PruneStalePartials(const std::filesystem::path& dest_root,
                         std::chrono::hours max_age = std::chrono::hours(24)) noexcept;
+[[nodiscard]] PartialCacheStats InspectPartialCache(const std::filesystem::path& dest_root) noexcept;
+void ClearPartialCache(const std::filesystem::path& dest_root) noexcept;
 
 class PathFileSink final : public FileSink {
 public:
@@ -59,6 +70,7 @@ public:
     [[nodiscard]] Result<std::size_t> ReadPrefix(std::uint64_t offset,
                                                  std::span<std::byte> out) const override;
     [[nodiscard]] Result<void> SetWriteOffset(std::uint64_t offset) override;
+    [[nodiscard]] Result<void> TruncateTo(std::uint64_t size) override;
     [[nodiscard]] Result<void> Write(std::span<const std::byte> data) override;
     [[nodiscard]] Result<std::filesystem::path> Commit() override;
     void PreserveForResume() noexcept override;
@@ -92,6 +104,7 @@ public:
     [[nodiscard]] Result<std::size_t> ReadPrefix(std::uint64_t offset,
                                                  std::span<std::byte> out) const override;
     [[nodiscard]] Result<void> SetWriteOffset(std::uint64_t offset) override;
+    [[nodiscard]] Result<void> TruncateTo(std::uint64_t size) override;
     [[nodiscard]] Result<void> Write(std::span<const std::byte> data) override;
     [[nodiscard]] Result<std::filesystem::path> Commit() override;
     void PreserveForResume() noexcept override;

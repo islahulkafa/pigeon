@@ -25,16 +25,7 @@ struct Hkdf2Output {
     std::array<std::uint8_t, 32> second{};
 };
 
-struct Hkdf3Output {
-    std::array<std::uint8_t, 32> first{};
-    std::array<std::uint8_t, 32> second{};
-    std::array<std::uint8_t, 32> third{};
-};
-
 [[nodiscard]] Hkdf2Output NoiseHkdf2(std::span<const std::uint8_t, 32> chaining_key,
-                                     std::span<const std::uint8_t> input_key_material) noexcept;
-
-[[nodiscard]] Hkdf3Output NoiseHkdf3(std::span<const std::uint8_t, 32> chaining_key,
                                      std::span<const std::uint8_t> input_key_material) noexcept;
 
 } // namespace pigeon

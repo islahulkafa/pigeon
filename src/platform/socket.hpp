@@ -44,7 +44,6 @@ public:
     [[nodiscard]] Result<void> SetNonBlocking(bool enabled);
     [[nodiscard]] Result<void> SetReuseAddr(bool enabled);
     [[nodiscard]] Result<void> SetBroadcast(bool enabled);
-    [[nodiscard]] Result<void> SetIpv6Only(bool enabled);
     [[nodiscard]] Result<void> SetNoDelay(bool enabled);
     [[nodiscard]] Result<void> SetRecvTimeout(std::chrono::milliseconds timeout);
     [[nodiscard]] Result<void> SetSendTimeout(std::chrono::milliseconds timeout);
@@ -54,7 +53,6 @@ public:
                                                const IpAddress& iface = IpAddress::AnyV4());
     [[nodiscard]] Result<void> SetMulticastInterfaceV4(const IpAddress& iface);
     [[nodiscard]] Result<void> SetMulticastLoopV4(bool enabled);
-    [[nodiscard]] Result<void> JoinMulticastV6(const IpAddress& group);
     [[nodiscard]] Result<void> Bind(const Endpoint& endpoint);
     [[nodiscard]] Result<void> Listen(int backlog = 128);
     [[nodiscard]] Result<std::optional<std::pair<NativeSocket, Endpoint>>> Accept();
@@ -68,8 +66,6 @@ public:
     RecvFrom(std::span<std::byte> buffer);
 
     [[nodiscard]] Result<Endpoint> LocalEndpoint() const;
-    [[nodiscard]] Result<Endpoint> RemoteEndpoint() const;
-    [[nodiscard]] Result<int> GetSocketError() const;
 
 private:
     NativeSocketHandle handle_{kInvalidSocket};

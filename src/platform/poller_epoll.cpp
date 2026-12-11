@@ -24,6 +24,7 @@ namespace {
 
 } // namespace
 
+Poller::Poller() noexcept = default;
 Poller::~Poller() noexcept {
     if (event_fd_ >= 0) {
         ::close(event_fd_);
@@ -35,8 +36,6 @@ Poller::~Poller() noexcept {
 
 Poller::Poller(Poller&& other) noexcept
     : epoll_fd_(std::exchange(other.epoll_fd_, -1)), event_fd_(std::exchange(other.event_fd_, -1)),
-      wakeup_rx_(std::move(other.wakeup_rx_)), wakeup_tx_(std::move(other.wakeup_tx_)),
-      wakeup_ep_(other.wakeup_ep_), entries_(std::move(other.entries_)),
       wake_pending_(std::move(other.wake_pending_)) {}
 
 Poller& Poller::operator=(Poller&& other) noexcept {
@@ -49,10 +48,6 @@ Poller& Poller::operator=(Poller&& other) noexcept {
         }
         epoll_fd_ = std::exchange(other.epoll_fd_, -1);
         event_fd_ = std::exchange(other.event_fd_, -1);
-        wakeup_rx_ = std::move(other.wakeup_rx_);
-        wakeup_tx_ = std::move(other.wakeup_tx_);
-        wakeup_ep_ = other.wakeup_ep_;
-        entries_ = std::move(other.entries_);
         wake_pending_ = std::move(other.wake_pending_);
     }
     return *this;
@@ -110,13 +105,6 @@ Result<void> Poller::Update(NativeSocketHandle handle, PollEvents interest) {
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, ev.data.fd, &ev) < 0) {
         return MakeError(ErrorCode::NotFound,
                          std::format("epoll_ctl(MOD) failed (errno {})", errno));
-    }
-    return {};
-}
-
-Result<void> Poller::Remove(NativeSocketHandle handle) {
-    if (handle != kInvalidSocket && epoll_fd_ >= 0) {
-        (void)::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, static_cast<int>(handle), nullptr);
     }
     return {};
 }

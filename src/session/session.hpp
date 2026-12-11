@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -23,11 +24,14 @@
 #include "platform/thread_pool.hpp"
 #include "protocol/manifest.hpp"
 #include "session/history_store.hpp"
+#include "session/pending_queue_store.hpp"
 #include "session/settings.hpp"
 #include "session/snapshot.hpp"
 #include "transfer/file_sink.hpp"
 #include "transfer/file_source.hpp"
+#include "transfer/rate_limiter.hpp"
 #include "transfer/receiver.hpp"
+#include "transfer/resume_store.hpp"
 #include "trust/identity_store.hpp"
 #include "trust/trust_store.hpp"
 
@@ -67,6 +71,13 @@ public:
     SendText(const Endpoint& target, std::optional<Fingerprint> expected_fp,
              std::string peer_name, std::string text);
 
+    [[nodiscard]] std::vector<std::uint64_t>
+    SendFilesToPeers(const std::vector<PeerSnapshot>& peers,
+                     const std::vector<std::filesystem::path>& paths);
+    [[nodiscard]] std::vector<std::uint64_t>
+    SendTextToPeers(const std::vector<PeerSnapshot>& peers, const std::string& text);
+    [[nodiscard]] std::size_t BroadcastClipboard(std::string text);
+
     void RespondTransfer(std::uint64_t request_id, ReceiveDecision decision);
     void CancelTransfer(std::uint64_t transfer_id);
     [[nodiscard]] Result<void> PauseTransfer(std::uint64_t transfer_id);
@@ -85,6 +96,14 @@ public:
     [[nodiscard]] Result<void> UpdateSettings(SessionSettings updated);
     void ClearHistory();
     void TriggerDiscoveryRefresh();
+    [[nodiscard]] PartialCacheStats ClearPartialCache();
+    [[nodiscard]] PartialCacheStats PartialCacheStatsNow() const;
+    [[nodiscard]] std::shared_ptr<BandwidthLimiter> SendLimiter() const noexcept {
+        return send_limiter_;
+    }
+    [[nodiscard]] std::shared_ptr<BandwidthLimiter> ReceiveLimiter() const noexcept {
+        return receive_limiter_;
+    }
 
 private:
     struct PendingTransferSlot {
@@ -112,25 +131,31 @@ private:
         std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> custom_sources;
     };
 
-    void EnqueueSendFiles(std::uint64_t transfer_id, Endpoint target,
-                          std::optional<Fingerprint> expected_fp,
-                          std::string peer_name,
-                          std::vector<std::filesystem::path> paths);
-
-    void EnqueueSendCustomSources(
-        std::uint64_t transfer_id, Endpoint target, std::optional<Fingerprint> expected_fp,
-        std::string peer_name, TransferManifest manifest,
-        std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> sources_box);
+    void EnqueueSendImpl(std::uint64_t transfer_id, Endpoint target,
+                         std::optional<Fingerprint> expected_fp, std::string peer_name,
+                         std::vector<std::filesystem::path> paths,
+                         TransferManifest custom_manifest,
+                         std::shared_ptr<std::vector<std::unique_ptr<FileSource>>> custom_sources);
+    [[nodiscard]] Result<std::uint64_t> RequeueSendTransfer(std::uint64_t transfer_id,
+                                                            bool is_resume);
 
     void EventLoop(std::stop_token stop_token);
     void HandleIncomingConnection(NativeSocket client_sock, Endpoint remote_ep);
     void HandleIncomingText(SecureChannel& channel, TextOfferMessage offer,
                             const Endpoint& remote_ep);
+    void HandleIncomingClipboardSync(SecureChannel& channel, ClipboardSyncMessage msg);
     void HandleIncomingPair(SecureChannel& channel, PairProposalMessage proposal,
                             const Endpoint& remote_ep);
+    void CompletePairExchange(SecureChannel& channel, std::uint64_t req_id,
+                              const std::string& peer_name, const Fingerprint& remote_fp,
+                              std::optional<Endpoint> peer_ep);
     void PublishSnapshot();
+    void RefreshPartialCacheLocked();
     void AppendLog(LogLevel level, std::string msg);
     [[nodiscard]] std::int64_t NowUnix() const noexcept;
+
+    [[nodiscard]] Endpoint ResolveTargetEndpointLocked(
+        const Endpoint& fallback, const std::optional<Fingerprint>& expected_fp) const noexcept;
 
     mutable std::mutex state_mu_;
     SessionSettings settings_{};
@@ -138,6 +163,12 @@ private:
     std::unique_ptr<TrustStore> trust_store_;
     std::unique_ptr<HistoryStore> history_store_;
     std::unique_ptr<PeerRegistry> peer_registry_;
+    std::unique_ptr<CompletedResumeStore> completed_resume_store_;
+    std::unique_ptr<SenderCheckpointCache> sender_checkpoint_cache_;
+    std::unique_ptr<CheckpointStore> recv_checkpoint_store_;
+    std::unique_ptr<PendingQueueStore> pending_queue_store_;
+    std::shared_ptr<BandwidthLimiter> send_limiter_;
+    std::shared_ptr<BandwidthLimiter> receive_limiter_;
     DiscoveryService discovery_;
     NativeSocket listener_;
     std::uint16_t bound_tcp_port_{0};
@@ -147,11 +178,16 @@ private:
     std::vector<PendingRequestSnapshot> pending_requests_;
     std::unordered_map<std::uint64_t, std::shared_ptr<PendingTransferSlot>> pending_transfer_slots_;
     std::unordered_map<std::uint64_t, std::shared_ptr<PendingPairSlot>> pending_pair_slots_;
-    std::vector<LogEntry> logs_;
+    std::deque<LogEntry> logs_;
+    PartialCacheStats cached_partial_cache_{};
 
     std::atomic<std::uint64_t> next_id_{1};
     std::uint64_t auto_copy_seq_{0};
     std::string auto_copy_text_;
+    std::uint64_t clipboard_sync_seq_{0};
+    std::string clipboard_sync_text_;
+    std::string clipboard_sync_sender_;
+    std::optional<Sha256Digest> last_clipboard_hash_;
     std::atomic<bool> running_{false};
     std::atomic<bool> discoverable_{true};
 

@@ -28,55 +28,15 @@ namespace {
     return out;
 }
 
-[[nodiscard]] int HexVal(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F') {
-        return 10 + (c - 'A');
-    }
-    return -1;
-}
-
-[[nodiscard]] std::string PercentDecode(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2U < s.size()) {
-            const int hi = HexVal(s[i + 1U]);
-            const int lo = HexVal(s[i + 2U]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2U;
-                continue;
-            }
-        } else if (s[i] == '+') {
-            out.push_back(' ');
-            continue;
-        }
-        out.push_back(s[i]);
-    }
-    return out;
-}
-
 } // namespace
 
 std::optional<Fingerprint> ParseFingerprintHex(std::string_view hex) noexcept {
-    if (hex.size() != 64U) {
+    auto bytes = HexDecode(hex);
+    Fingerprint fp{};
+    if (!bytes || bytes->size() != fp.size()) {
         return std::nullopt;
     }
-    Fingerprint fp{};
-    for (std::size_t i = 0; i < 32U; ++i) {
-        const int hi = HexVal(hex[i * 2U]);
-        const int lo = HexVal(hex[i * 2U + 1U]);
-        if (hi < 0 || lo < 0) {
-            return std::nullopt;
-        }
-        fp[i] = static_cast<std::uint8_t>((hi << 4) | lo);
-    }
+    std::memcpy(fp.data(), bytes->data(), fp.size());
     return fp;
 }
 

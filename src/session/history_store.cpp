@@ -1,11 +1,11 @@
 #include "session/history_store.hpp"
 
-#include "platform/file.hpp"
+#include "core/encoding.hpp"
+#include "platform/file_io.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <format>
 
 namespace pigeon {
 
@@ -14,34 +14,16 @@ namespace {
 constexpr std::array<std::uint8_t, 4> kHistMagicV1{'P', 'G', 'H', '1'};
 constexpr std::array<std::uint8_t, 4> kHistMagicV2{'P', 'G', 'H', '2'};
 
-void WriteU16(std::vector<std::uint8_t>& out, std::uint16_t v) {
-    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
-}
-
-void WriteU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
-    out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
-}
-
-void WriteU64(std::vector<std::uint8_t>& out, std::uint64_t v) {
-    for (int i = 7; i >= 0; --i) {
-        out.push_back(static_cast<std::uint8_t>((v >> (static_cast<unsigned>(i) * 8U)) & 0xFFU));
-    }
-}
-
 void WriteStr(std::vector<std::uint8_t>& out, std::string_view s) {
     const std::size_t n = std::min<std::size_t>(s.size(), 1024U);
-    WriteU16(out, static_cast<std::uint16_t>(n));
+    WriteU16Be(out, static_cast<std::uint16_t>(n));
     out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(s.data()),
                reinterpret_cast<const std::uint8_t*>(s.data()) + n);
 }
 
 void WriteStrU32(std::vector<std::uint8_t>& out, std::string_view s) {
     const std::size_t n = std::min<std::size_t>(s.size(), 64U * 1024U);
-    WriteU32(out, static_cast<std::uint32_t>(n));
+    WriteU32Be(out, static_cast<std::uint32_t>(n));
     out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(s.data()),
                reinterpret_cast<const std::uint8_t*>(s.data()) + n);
 }
@@ -54,24 +36,15 @@ Result<void> HistoryStore::Load() {
         entries_.clear();
         return {};
     }
-    auto f = NativeFile::OpenReadOnly(file_path_);
-    if (!f) {
-        return std::unexpected(f.error());
+    auto raw = ReadWholeFile(file_path_, 8U * 1024U * 1024U);
+    if (!raw) {
+        return std::unexpected(raw.error());
     }
-    auto sz = f->Size();
-    if (!sz || *sz < 8U || *sz > 8U * 1024U * 1024U) {
+    if (raw->size() < 8U) {
         return MakeError(ErrorCode::ParseError, "Invalid history file size");
     }
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(*sz));
-    std::size_t got = 0;
-    while (got < data.size()) {
-        auto n = f->ReadAt(got, std::span<std::byte>(reinterpret_cast<std::byte*>(data.data() + got),
-                                                     data.size() - got));
-        if (!n || *n == 0U) {
-            return MakeError(ErrorCode::IoError, "Short read on history file");
-        }
-        got += *n;
-    }
+    const auto data = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw->data()), raw->size());
     const bool is_v1 = std::memcmp(data.data(), kHistMagicV1.data(), 4U) == 0;
     const bool is_v2 = std::memcmp(data.data(), kHistMagicV2.data(), 4U) == 0;
     if (!is_v1 && !is_v2) {
@@ -79,24 +52,18 @@ Result<void> HistoryStore::Load() {
     }
 
     auto read_u16 = [&](std::size_t& pos) -> std::uint16_t {
-        const auto v =
-            static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[pos]) << 8U) | data[pos + 1U]);
+        const auto v = ReadU16Be(data.data() + pos);
         pos += 2U;
         return v;
     };
     auto read_u32 = [&](std::size_t& pos) -> std::uint32_t {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[pos]) << 24U) |
-                                (static_cast<std::uint32_t>(data[pos + 1U]) << 16U) |
-                                (static_cast<std::uint32_t>(data[pos + 2U]) << 8U) |
-                                static_cast<std::uint32_t>(data[pos + 3U]);
+        const auto v = ReadU32Be(data.data() + pos);
         pos += 4U;
         return v;
     };
     auto read_u64 = [&](std::size_t& pos) -> std::uint64_t {
-        std::uint64_t v = 0;
-        for (int b = 0; b < 8; ++b) {
-            v = (v << 8U) | data[pos++];
-        }
+        const auto v = ReadU64Be(data.data() + pos);
+        pos += 8U;
         return v;
     };
 
@@ -118,18 +85,6 @@ Result<void> HistoryStore::Load() {
         e.total_bytes = read_u64(pos);
         e.status = static_cast<TransferStatus>(data[pos++]);
         e.timestamp_unix = static_cast<std::int64_t>(read_u64(pos));
-
-        auto read_str = [&]() -> bool {
-            if (pos + 2U > data.size()) {
-                return false;
-            }
-            const std::uint16_t len = read_u16(pos);
-            if (pos + len > data.size()) {
-                return false;
-            }
-            pos += len;
-            return true;
-        };
 
         auto read_str_val = [&](std::string& dst) -> bool {
             if (pos + 2U > data.size()) {
@@ -155,7 +110,6 @@ Result<void> HistoryStore::Load() {
             pos += len;
             return true;
         };
-        (void)read_str;
         if (!read_str_val(e.peer_name) || !read_str_val(e.summary) ||
             !read_str_val(e.error_message)) {
             break;
@@ -178,15 +132,15 @@ Result<void> HistoryStore::Load() {
 Result<void> HistoryStore::SaveAtomic() const {
     std::vector<std::uint8_t> out;
     out.insert(out.end(), kHistMagicV2.begin(), kHistMagicV2.end());
-    WriteU32(out, static_cast<std::uint32_t>(entries_.size()));
+    WriteU32Be(out, static_cast<std::uint32_t>(entries_.size()));
     for (const auto& e : entries_) {
-        WriteU64(out, e.id);
+        WriteU64Be(out, e.id);
         out.push_back(static_cast<std::uint8_t>(e.direction));
         out.insert(out.end(), e.peer_fingerprint.begin(), e.peer_fingerprint.end());
-        WriteU32(out, static_cast<std::uint32_t>(e.file_count));
-        WriteU64(out, e.total_bytes);
+        WriteU32Be(out, static_cast<std::uint32_t>(e.file_count));
+        WriteU64Be(out, e.total_bytes);
         out.push_back(static_cast<std::uint8_t>(e.status));
-        WriteU64(out, static_cast<std::uint64_t>(e.timestamp_unix));
+        WriteU64Be(out, static_cast<std::uint64_t>(e.timestamp_unix));
         WriteStr(out, e.peer_name);
         WriteStr(out, e.summary);
         WriteStr(out, e.error_message);
@@ -195,36 +149,7 @@ Result<void> HistoryStore::SaveAtomic() const {
         WriteStrU32(out, e.text_content);
     }
 
-    auto tmp = file_path_;
-    tmp += ".tmp";
-    {
-        auto f = NativeFile::CreateTruncated(tmp, true);
-        if (!f) {
-            return std::unexpected(f.error());
-        }
-        std::size_t written = 0;
-        while (written < out.size()) {
-            auto n = f->WriteAt(written,
-                                std::span<const std::byte>(
-                                    reinterpret_cast<const std::byte*>(out.data() + written),
-                                    out.size() - written));
-            if (!n) {
-                return std::unexpected(n.error());
-            }
-            written += *n;
-        }
-        if (auto fl = f->Flush(); !fl) {
-            return std::unexpected(fl.error());
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, file_path_, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return MakeError(ErrorCode::IoError,
-                         std::format("Atomic rename of history failed: {}", ec.message()));
-    }
-    return {};
+    return AtomicWriteFile(file_path_, std::as_bytes(std::span<const std::uint8_t>(out)));
 }
 
 void HistoryStore::Add(HistoryEntry entry) {

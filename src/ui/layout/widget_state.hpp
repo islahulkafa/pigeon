@@ -1,9 +1,11 @@
 #pragma once
 
-#include "ui/layout/yoga_node.hpp"
+#include "core/encoding.hpp"
+#include "ui/layout/window_layout.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,7 +15,7 @@
 
 namespace pigeon {
 
-enum class TaskbarProgressMode : std::uint8_t { None = 0, Normal, Paused, Error };
+enum class TaskbarProgressMode : std::uint8_t { None = 0, Normal };
 
 struct TextInputState {
     std::string text;
@@ -40,22 +42,20 @@ struct TextInputState {
     void MoveRight(bool extend_selection) noexcept;
     void MoveHome(bool extend_selection) noexcept;
     void MoveEnd(bool extend_selection) noexcept;
+    bool HandleKey(std::uint32_t vk, bool ctrl, bool shift,
+                   const std::function<std::string()>& get_clip,
+                   const std::function<void(std::string_view)>& set_clip);
 };
 
 struct ScrollState {
     float offset_y{0.0F};
-    float target_offset_y{0.0F};
     float content_height{0.0F};
     float viewport_height{0.0F};
 
     void SetBounds(float content_h, float viewport_h) noexcept;
     void ScrollBy(float delta_y) noexcept;
-    void SmoothScrollBy(float delta_y, bool animate) noexcept;
-    bool StepAnimation(float dt_sec, bool animate) noexcept;
     void Clamp() noexcept;
-    [[nodiscard]] bool IsAnimating() const noexcept;
     [[nodiscard]] float MaxScroll() const noexcept;
-    [[nodiscard]] UiRect ScrollbarThumbRect(UiRect track) const noexcept;
 };
 
 struct SplitPaneState {
@@ -97,10 +97,6 @@ struct DialogMetrics {
     static constexpr float kFooterH = 44.0F;
     static constexpr float kInputH = 26.0F;
     static constexpr float kButtonH = 28.0F;
-    static constexpr float kGroupPad = 12.0F;
-    static constexpr float kGroupTopOffset = 22.0F;
-    static constexpr float kRowGap = 8.0F;
-    static constexpr float kSectionGap = 10.0F;
 };
 
 [[nodiscard]] UiRect ComputeDialogBodyRect(float win_w, float win_h) noexcept;
@@ -109,7 +105,6 @@ struct DialogMetrics {
                                                                    float cancel_w = 88.0F) noexcept;
 bool CycleTextInputFocus(std::span<TextInputState* const> inputs, bool reverse) noexcept;
 
-[[nodiscard]] std::string FormatBytes(std::uint64_t bytes);
 [[nodiscard]] std::string FormatSpeed(double bytes_per_sec);
 [[nodiscard]] std::string FormatEta(std::int64_t seconds);
 

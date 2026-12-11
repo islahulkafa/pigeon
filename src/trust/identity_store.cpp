@@ -1,7 +1,7 @@
 #include "trust/identity_store.hpp"
 
 #include "crypto/sha256.hpp"
-#include "platform/file.hpp"
+#include "platform/file_io.hpp"
 
 #include <cstring>
 #include <format>
@@ -12,77 +12,9 @@
 #endif
 #include <windows.h>
 #include <dpapi.h>
-#else
-#include <sys/stat.h>
 #endif
 
 namespace pigeon {
-
-namespace {
-
-Result<std::vector<std::uint8_t>> ReadAllBytes(const std::filesystem::path& path) {
-    auto f = NativeFile::OpenReadOnly(path);
-    if (!f) {
-        return std::unexpected(f.error());
-    }
-    auto sz = f->Size();
-    if (!sz) {
-        return std::unexpected(sz.error());
-    }
-    if (*sz > 65536U) {
-        return MakeError(ErrorCode::ParseError, "Identity file unexpectedly large");
-    }
-    std::vector<std::uint8_t> buf(static_cast<std::size_t>(*sz));
-    std::size_t read = 0;
-    while (read < buf.size()) {
-        auto n = f->ReadAt(read, std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data() + read),
-                                                      buf.size() - read));
-        if (!n || *n == 0U) {
-            return MakeError(ErrorCode::IoError, "Short read on identity file");
-        }
-        read += *n;
-    }
-    return buf;
-}
-
-Result<void> WriteAtomicBytes(const std::filesystem::path& path,
-                              std::span<const std::uint8_t> bytes) {
-    auto tmp = path;
-    tmp += ".tmp";
-    {
-        auto f = NativeFile::CreateTruncated(tmp, true);
-        if (!f) {
-            return std::unexpected(f.error());
-        }
-        std::size_t written = 0;
-        while (written < bytes.size()) {
-            auto n = f->WriteAt(written,
-                                std::span<const std::byte>(
-                                    reinterpret_cast<const std::byte*>(bytes.data() + written),
-                                    bytes.size() - written));
-            if (!n) {
-                return std::unexpected(n.error());
-            }
-            written += *n;
-        }
-        if (auto fl = f->Flush(); !fl) {
-            return std::unexpected(fl.error());
-        }
-    }
-#ifndef _WIN32
-    (void)::chmod(tmp.c_str(), 0600);
-#endif
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return MakeError(ErrorCode::IoError,
-                         std::format("Atomic rename of identity failed: {}", ec.message()));
-    }
-    return {};
-}
-
-} // namespace
 
 Result<DeviceIdentity> IdentityStore::FromRawPrivateKey(std::span<const std::uint8_t> raw_32_bytes) {
     if (raw_32_bytes.size() != 32U) {
@@ -110,13 +42,13 @@ Result<DeviceIdentity> IdentityStore::LoadOrCreate(const std::filesystem::path& 
     const auto path = data_dir / "identity.dat";
     std::error_code ec;
     if (std::filesystem::exists(path, ec)) {
-        auto blob = ReadAllBytes(path);
+        auto blob = ReadWholeFile(path, 65536U);
         if (!blob) {
             return std::unexpected(blob.error());
         }
 #ifdef _WIN32
         DATA_BLOB in_blob{};
-        in_blob.pbData = blob->data();
+        in_blob.pbData = reinterpret_cast<BYTE*>(blob->data());
         in_blob.cbData = static_cast<DWORD>(blob->size());
         DATA_BLOB out_blob{};
         if (CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr,
@@ -129,7 +61,8 @@ Result<DeviceIdentity> IdentityStore::LoadOrCreate(const std::filesystem::path& 
         LocalFree(out_blob.pbData);
         return res;
 #else
-        return FromRawPrivateKey(*blob);
+        return FromRawPrivateKey(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(blob->data()), blob->size()));
 #endif
     }
 
@@ -148,14 +81,18 @@ Result<DeviceIdentity> IdentityStore::LoadOrCreate(const std::filesystem::path& 
         return MakeError(ErrorCode::CryptoError,
                          std::format("CryptProtectData failed (Win32 {})", GetLastError()));
     }
-    const auto write_res = WriteAtomicBytes(
-        path, std::span<const std::uint8_t>(out_blob.pbData, out_blob.cbData));
+    const auto write_res = AtomicWriteFile(
+        path, std::span<const std::byte>(reinterpret_cast<const std::byte*>(out_blob.pbData),
+                                         out_blob.cbData),
+        true);
     LocalFree(out_blob.pbData);
     if (!write_res) {
         return std::unexpected(write_res.error());
     }
 #else
-    if (auto write_res = WriteAtomicBytes(path, created->keypair.private_key); !write_res) {
+    if (auto write_res = AtomicWriteFile(
+            path, std::as_bytes(std::span<const std::uint8_t>(created->keypair.private_key)), true);
+        !write_res) {
         return std::unexpected(write_res.error());
     }
 #endif

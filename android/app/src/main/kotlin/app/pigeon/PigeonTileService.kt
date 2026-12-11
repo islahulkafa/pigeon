@@ -9,7 +9,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class PigeonTileService : TileService() {
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -17,17 +20,23 @@ class PigeonTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        PigeonBridge.ensureStarted(applicationContext)
-        updateTile(
-            discoverable = PigeonBridge.backgroundDiscoverable.value,
-            snap = PigeonBridge.snapshot.value,
-        )
+        PigeonBridge.ensureStartedAsync(applicationContext)
         collectJob?.cancel()
         collectJob = tileScope.launch {
-            combine(PigeonBridge.backgroundDiscoverable, PigeonBridge.snapshot) { bg, snap ->
-                bg to snap
-            }.collect { (bg, snap) ->
-                updateTile(bg, snap)
+            combine(
+                PigeonBridge.backgroundDiscoverable,
+                PigeonBridge.snapshot.map { snap -> snap.transfers.count { it.status == 0 || it.status == 1 } }.distinctUntilChanged(),
+            ) { bg, activeCount ->
+                bg to activeCount
+            }.distinctUntilChanged().collect { (bg, activeCount) ->
+                val primaryIp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    withContext(Dispatchers.IO) {
+                        NetworkAddressProvider.activeIpv4Endpoints().firstOrNull()?.ip
+                    }
+                } else {
+                    null
+                }
+                updateTile(bg, activeCount, primaryIp)
             }
         }
     }
@@ -40,7 +49,7 @@ class PigeonTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        PigeonBridge.ensureStarted(applicationContext)
+        PigeonBridge.ensureStartedAsync(applicationContext)
         val currentlyEnabled = PigeonBridge.backgroundDiscoverable.value
         val nextEnabled = !currentlyEnabled
         if (nextEnabled) {
@@ -48,7 +57,17 @@ class PigeonTileService : TileService() {
         } else {
             ReceiveService.stop(applicationContext)
         }
-        updateTile(nextEnabled, PigeonBridge.snapshot.value)
+        val activeCount = PigeonBridge.snapshot.value.transfers.count { it.status == 0 || it.status == 1 }
+        tileScope.launch {
+            val primaryIp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                withContext(Dispatchers.IO) {
+                    NetworkAddressProvider.activeIpv4Endpoints().firstOrNull()?.ip
+                }
+            } else {
+                null
+            }
+            updateTile(nextEnabled, activeCount, primaryIp)
+        }
     }
 
     override fun onDestroy() {
@@ -57,9 +76,8 @@ class PigeonTileService : TileService() {
         super.onDestroy()
     }
 
-    private fun updateTile(discoverable: Boolean, snap: PigeonUiSnapshot) {
+    private fun updateTile(discoverable: Boolean, activeTransfers: Int, primaryIp: String?) {
         val tile = qsTile ?: return
-        val activeTransfers = snap.transfers.count { it.status == 0 || it.status == 1 }
         tile.label = "Pigeon Receive"
         tile.state = if (discoverable || activeTransfers > 0) {
             Tile.STATE_ACTIVE
@@ -67,7 +85,6 @@ class PigeonTileService : TileService() {
             Tile.STATE_INACTIVE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val primaryIp = NetworkAddressProvider.activeIpv4Endpoints().firstOrNull()?.ip
             tile.subtitle = formatTileSubtitle(discoverable || activeTransfers > 0, activeTransfers, primaryIp)
         }
         tile.updateTile()

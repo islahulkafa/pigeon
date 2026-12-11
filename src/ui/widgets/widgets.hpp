@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ui/layout/animation.hpp"
 #include "ui/layout/theme.hpp"
 #include "ui/layout/widget_state.hpp"
 #include "ui/widgets/icons.hpp"
@@ -28,7 +27,6 @@ struct ContextMenuItem {
     bool destructive{false};
     std::optional<IconId> icon;
     SkRect rect{};
-    AnimatedFloat check_anim{};
 
     [[nodiscard]] static ContextMenuItem Separator() {
         ContextMenuItem item;
@@ -53,7 +51,6 @@ struct ContextMenuItem {
         item.action = cmd;
         item.checkable = true;
         item.checked = is_checked;
-        item.check_anim.Snap(is_checked ? 1.0F : 0.0F);
         return item;
     }
 };

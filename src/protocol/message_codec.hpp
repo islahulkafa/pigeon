@@ -28,7 +28,8 @@ enum class MessageType : std::uint8_t {
     PairConfirm = 0x09,
     Continuation = 0x0A,
     TextOffer = 0x0B,
-    FileResume = 0x0C
+    FileResume = 0x0C,
+    ClipboardSync = 0x0D
 };
 
 struct OfferMessage {
@@ -96,10 +97,17 @@ struct FileResumeMessage {
     [[nodiscard]] bool operator==(const FileResumeMessage&) const = default;
 };
 
+struct ClipboardSyncMessage {
+    std::string sender_name;
+    Sha256Digest content_sha256{};
+    std::string text;
+    [[nodiscard]] bool operator==(const ClipboardSyncMessage&) const = default;
+};
+
 using ProtocolMessage =
     std::variant<OfferMessage, AcceptMessage, DeclineMessage, FileDataMessage, FileEndMessage,
                  DoneMessage, CancelMessage, PairProposalMessage, PairConfirmMessage,
-                 TextOfferMessage, FileResumeMessage>;
+                 TextOfferMessage, FileResumeMessage, ClipboardSyncMessage>;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> EncodeMessage(const ProtocolMessage& msg);
 [[nodiscard]] Result<ProtocolMessage> DecodeMessage(std::span<const std::uint8_t> bytes);

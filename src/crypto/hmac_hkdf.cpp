@@ -95,25 +95,4 @@ Hkdf2Output NoiseHkdf2(std::span<const std::uint8_t, 32> chaining_key,
     return out;
 }
 
-Hkdf3Output NoiseHkdf3(std::span<const std::uint8_t, 32> chaining_key,
-                       std::span<const std::uint8_t> input_key_material) noexcept {
-    auto temp_key = HmacSha256(chaining_key, input_key_material);
-    const std::array<std::uint8_t, 1> c1{0x01U};
-    Hkdf3Output out{};
-    out.first = HmacSha256(temp_key, c1);
-
-    std::array<std::uint8_t, 33> buf{};
-    std::memcpy(buf.data(), out.first.data(), 32U);
-    buf[32] = 0x02U;
-    out.second = HmacSha256(temp_key, buf);
-
-    std::memcpy(buf.data(), out.second.data(), 32U);
-    buf[32] = 0x03U;
-    out.third = HmacSha256(temp_key, buf);
-
-    SecureZero(temp_key);
-    SecureZero(buf);
-    return out;
-}
-
 } // namespace pigeon

@@ -1,8 +1,9 @@
 #pragma once
 
+#include "core/encoding.hpp"
+
 #include <array>
 #include <cstdint>
-#include <format>
 #include <string>
 #include <string_view>
 
@@ -33,12 +34,7 @@ enum class DevicePlatform : std::uint8_t {
 }
 
 [[nodiscard]] inline std::string FingerprintToHex(const Fingerprint& fp) {
-    std::string out;
-    out.reserve(fp.size() * 2U);
-    for (const std::uint8_t b : fp) {
-        std::format_to(std::back_inserter(out), "{:02x}", b);
-    }
-    return out;
+    return HexEncode(fp);
 }
 
 [[nodiscard]] inline std::string ShortFingerprint(const Fingerprint& fp) {

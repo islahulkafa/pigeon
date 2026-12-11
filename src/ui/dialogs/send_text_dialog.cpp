@@ -13,7 +13,7 @@ void SendTextDialog::Open(std::string peer_name, std::string initial_text,
     peer_name_ = std::move(peer_name);
     on_get_clipboard_ = std::move(on_get_clipboard);
     on_send_ = std::move(on_send);
-    text_input_.placeholder = "Enter text or URL to send...";
+    text_input_.placeholder = "Text or URL";
     text_input_.SetText(std::move(initial_text));
     text_input_.Focus(true);
     error_text_.clear();
@@ -22,7 +22,7 @@ void SendTextDialog::Open(std::string peer_name, std::string initial_text,
 
 void SendTextDialog::TrySubmit() {
     if (text_input_.text.empty()) {
-        error_text_ = "Enter text or paste from clipboard";
+        error_text_ = "Enter text";
         return;
     }
     if (text_input_.text.size() > kMaxTextMessageBytes) {
@@ -47,10 +47,10 @@ void SendTextDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& fo
                 palette.text_primary, SkRect::MakeXYWH(body.x, y, body.w, 22.0F));
     y += 28.0F;
 
-    DrawTextBox(canvas, "Message or link", font_small, palette.text_secondary,
+    DrawTextBox(canvas, "Message", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x, y, body.w - 118.0F, 22.0F));
-    paste_rect_ = SkRect::MakeXYWH(body.x + body.w - 112.0F, y - 2.0F, 112.0F, 24.0F);
-    DrawToolbarButton(canvas, paste_rect_, "Paste Clipboard", font_small, palette,
+    paste_rect_ = SkRect::MakeXYWH(body.x + body.w - 78.0F, y - 2.0F, 78.0F, 24.0F);
+    DrawToolbarButton(canvas, paste_rect_, "Paste", font_small, palette,
                       paste_rect_.contains(mouse_x_, mouse_y_), false, true, false, false);
     y += 26.0F;
 
@@ -58,8 +58,12 @@ void SendTextDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& fo
     DrawTextInput(canvas, text_rect_, text_input_, font_body, palette, show_cursor);
     y += DialogMetrics::kInputH + 8.0F;
 
-    DrawTextBox(canvas, std::format("{} / {} bytes", text_input_.text.size(), kMaxTextMessageBytes),
-                font_small, palette.text_muted, SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
+    if (text_input_.text.size() > 4096U) {
+        DrawTextBox(canvas,
+                    std::format("{} / {}", FormatBytes(text_input_.text.size()),
+                                FormatBytes(kMaxTextMessageBytes)),
+                    font_small, palette.text_muted, SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
+    }
 
     const auto [primary_ui, cancel_ui] = ComputeDialogFooterButtons(w, h, 92.0F, 88.0F);
     send_rect_ = ToSkRect(primary_ui);

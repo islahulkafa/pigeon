@@ -38,7 +38,7 @@ struct ReadyEvent {
 
 class Poller {
 public:
-    Poller() = default;
+    Poller() noexcept;
     ~Poller() noexcept;
 
     Poller(const Poller&) = delete;
@@ -50,25 +50,26 @@ public:
 
     [[nodiscard]] Result<void> Add(NativeSocketHandle handle, PollEvents interest);
     [[nodiscard]] Result<void> Update(NativeSocketHandle handle, PollEvents interest);
-    [[nodiscard]] Result<void> Remove(NativeSocketHandle handle);
 
     [[nodiscard]] Result<std::vector<ReadyEvent>> Poll(std::chrono::milliseconds timeout);
     void WakeUp() noexcept;
 
 private:
+#ifdef _WIN32
     struct Entry {
         NativeSocketHandle handle{kInvalidSocket};
         PollEvents interest{PollEvents::None};
     };
-
-#ifndef _WIN32
-    int epoll_fd_{-1};
-    int event_fd_{-1};
-#endif
+    struct WinScratch;
     NativeSocket wakeup_rx_;
     NativeSocket wakeup_tx_;
     Endpoint wakeup_ep_;
     std::vector<Entry> entries_;
+    std::unique_ptr<WinScratch> scratch_;
+#else
+    int epoll_fd_{-1};
+    int event_fd_{-1};
+#endif
     std::unique_ptr<std::atomic<bool>> wake_pending_{std::make_unique<std::atomic<bool>>(false)};
 };
 

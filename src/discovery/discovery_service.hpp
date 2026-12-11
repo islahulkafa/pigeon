@@ -36,7 +36,6 @@ public:
     void Stop() noexcept;
 
     void SetDiscoverable(bool enabled) noexcept;
-    [[nodiscard]] bool IsDiscoverable() const noexcept;
     void SetDeviceName(std::string name);
     void RefreshInterfaces();
 

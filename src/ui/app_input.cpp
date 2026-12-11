@@ -1,7 +1,6 @@
 #include "ui/app.hpp"
 
 #include "protocol/message_codec.hpp"
-#include "ui/layout/table_model.hpp"
 
 #include <algorithm>
 
@@ -35,6 +34,7 @@ enum MenuCmd {
     kCmdResumeTransfer,
     kCmdCancelTransfer,
     kCmdShowQr,
+    kCmdWebShare,
 };
 
 } // namespace
@@ -122,10 +122,51 @@ void PigeonApp::OnMouseMove(float phys_x, float phys_y) {
     } else {
         window_.SetCursorShape(CursorShape::Arrow);
     }
-    window_.RequestRedraw();
+
+    std::uint64_t hover_id = 0;
+    for (std::size_t i = 0; i < menu_item_rects_.size(); ++i) {
+        if (menu_item_rects_[i].contains(mouse_x_, mouse_y_)) {
+            hover_id = 0x10000ULL | i;
+            break;
+        }
+    }
+    if (hover_id == 0U) {
+        for (std::size_t i = 0; i < toolbar_buttons_.size(); ++i) {
+            if (toolbar_buttons_[i].rect.contains(mouse_x_, mouse_y_)) {
+                hover_id = 0x20000ULL | i;
+                break;
+            }
+        }
+    }
+    if (hover_id == 0U) {
+        for (std::size_t i = 0; i < sidebar_item_rects_.size(); ++i) {
+            if (sidebar_item_rects_[i].contains(mouse_x_, mouse_y_)) {
+                hover_id = 0x30000ULL | i;
+                break;
+            }
+        }
+    }
+    if (hover_id == 0U) {
+        for (std::size_t i = 0; i < inspector_tab_rects_.size(); ++i) {
+            if (inspector_tab_rects_[i].contains(mouse_x_, mouse_y_)) {
+                hover_id = 0x40000ULL | i;
+                break;
+            }
+        }
+    }
+    if (hover_id == 0U && inspector_open_ && split_rect_.contains(mouse_x_, mouse_y_)) {
+        hover_id = 0x50000ULL;
+    }
+
+    static std::uint64_t last_hover_id = 0;
+    if (split_.dragging || context_menu_open_ || !same_tip || hover_id != last_hover_id) {
+        last_hover_id = hover_id;
+        window_.RequestRedraw();
+    }
 }
 
-void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float phys_y, bool, bool) {
+void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float phys_y, bool ctrl,
+                              bool shift) {
     const float dpi = std::max(1.0F, window_.DpiScale());
     mouse_x_ = phys_x / dpi;
     mouse_y_ = phys_y / dpi;
@@ -170,10 +211,12 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
         }
         if (search_rect_.contains(mouse_x_, mouse_y_)) {
             search_input_.Focus(false);
+            UpdateCursorBlinkTimer();
             window_.RequestRedraw();
             return;
         }
         search_input_.Blur();
+        UpdateCursorBlinkTimer();
     }
 
     if (down) {
@@ -191,11 +234,10 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                 context_menu_items_.push_back(
                     ContextMenuItem::Action("Send Folder...", kCmdSendFolder, IconId::Folder));
                 context_menu_items_.push_back(
-                    ContextMenuItem::Action("Send Text / Clipboard...", kCmdSendText,
-                                            IconId::FileText));
+                    ContextMenuItem::Action("Send Text...", kCmdSendText, IconId::FileText));
                 context_menu_items_.push_back(ContextMenuItem::Separator());
                 context_menu_items_.push_back(
-                    ContextMenuItem::Action("Pair Device", kCmdPair, IconId::Shield));
+                    ContextMenuItem::Action("Pair", kCmdPair, IconId::Shield));
             } else if (active_section_ == SidebarSection::Transfers && snapshot_ &&
                        *row < snapshot_->transfers.size()) {
                 const auto& tx = snapshot_->transfers[*row];
@@ -211,7 +253,7 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                         context_menu_items_.push_back(
                             ContextMenuItem::Action("Open File", kCmdOpenFile, IconId::FileText));
                         context_menu_items_.push_back(ContextMenuItem::Action(
-                            "Show in Explorer", kCmdRevealInExplorer, IconId::Folder));
+                            "Show in Folder", kCmdRevealInExplorer, IconId::Folder));
                     }
                 } else if (tx.can_retry && tx.status == TransferStatus::Failed) {
                     context_menu_items_.push_back(
@@ -252,7 +294,7 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                         context_menu_items_.push_back(
                             ContextMenuItem::Action("Open File", kCmdOpenFile, IconId::FileText));
                         context_menu_items_.push_back(ContextMenuItem::Action(
-                            "Show in Explorer", kCmdRevealInExplorer, IconId::Folder));
+                            "Show in Folder", kCmdRevealInExplorer, IconId::Folder));
                     }
                     context_menu_items_.push_back(ContextMenuItem::Separator());
                 }
@@ -301,12 +343,15 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                 OpenQrCodeWindow();
                 break;
             case 5:
-                session_.TriggerDiscoveryRefresh();
+                OpenWebShareWindow();
                 break;
             case 6:
-                TriggerPairSelected();
+                session_.TriggerDiscoveryRefresh();
                 break;
             case 7:
+                TriggerPairSelected();
+                break;
+            case 8:
                 if (snapshot_ && active_section_ == SidebarSection::Transfers &&
                     selected_row_.has_value() && *selected_row_ < snapshot_->transfers.size()) {
                     const auto& tx = snapshot_->transfers[*selected_row_];
@@ -317,10 +362,10 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
                     }
                 }
                 break;
-            case 8:
+            case 9:
                 TriggerCancelSelected();
                 break;
-            case 9:
+            case 10:
                 OpenSettingsWindow();
                 break;
             default:
@@ -371,7 +416,35 @@ void PigeonApp::OnMouseButton(MouseButton btn, bool down, float phys_x, float ph
         const bool is_double_click =
             last_click_row_.has_value() && *last_click_row_ == *row &&
             (now - last_click_time_) <= std::chrono::milliseconds(400);
-        selected_row_ = *row;
+        if (active_section_ == SidebarSection::Nearby && snapshot_) {
+            const auto peers = FilteredPeers(*snapshot_);
+            if (*row < peers.size()) {
+                const Fingerprint& fp = peers[*row]->fingerprint;
+                if (ctrl) {
+                    auto it = std::find(selected_peer_fps_.begin(), selected_peer_fps_.end(), fp);
+                    if (it != selected_peer_fps_.end()) {
+                        selected_peer_fps_.erase(it);
+                    } else {
+                        selected_peer_fps_.push_back(fp);
+                    }
+                    selected_row_ = *row;
+                } else if (shift && selected_row_.has_value() && *selected_row_ < peers.size()) {
+                    const std::size_t lo = std::min(*selected_row_, *row);
+                    const std::size_t hi = std::max(*selected_row_, *row);
+                    selected_peer_fps_.clear();
+                    for (std::size_t i = lo; i <= hi; ++i) {
+                        selected_peer_fps_.push_back(peers[i]->fingerprint);
+                    }
+                    selected_row_ = *row;
+                } else {
+                    selected_peer_fps_.clear();
+                    selected_peer_fps_.push_back(fp);
+                    selected_row_ = *row;
+                }
+            }
+        } else {
+            selected_row_ = *row;
+        }
         last_click_row_ = *row;
         last_click_time_ = now;
         if (is_double_click && snapshot_) {
@@ -418,16 +491,14 @@ void PigeonApp::OnKey(std::uint32_t vk, bool down, bool ctrl, bool shift, bool) 
         if (vk == 0x1B) {
             search_input_.SetText({});
             search_input_.Blur();
-        } else if (vk == 0x08) {
-            search_input_.Backspace();
-        } else if (vk == 0x2E) {
-            search_input_.DeleteForward();
-        } else if (vk == 0x25) {
-            search_input_.MoveLeft(shift);
-        } else if (vk == 0x27) {
-            search_input_.MoveRight(shift);
-        } else if (ctrl && vk == 'A') {
-            search_input_.SelectAll();
+            UpdateCursorBlinkTimer();
+        } else {
+            search_input_.HandleKey(
+                vk, ctrl, shift,
+                [this]() { return Win32Window::GetClipboardText(window_.Hwnd()); },
+                [this](std::string_view text) {
+                    Win32Window::SetClipboardText(window_.Hwnd(), text);
+                });
         }
         window_.RequestRedraw();
         return;
@@ -498,28 +569,29 @@ void PigeonApp::OpenMenuDropdown(std::size_t menu_idx) {
         context_menu_items_ = {
             ContextMenuItem::Action("Send Files...", kCmdSendFiles, IconId::Send),
             ContextMenuItem::Action("Send Folder...", kCmdSendFolder, IconId::Folder),
-            ContextMenuItem::Action("Send Text / Clipboard...", kCmdSendText, IconId::FileText),
+            ContextMenuItem::Action("Send Text...", kCmdSendText, IconId::FileText),
             ContextMenuItem::Separator(),
             ContextMenuItem::Action("Exit", kCmdExit, IconId::Close),
         };
     } else if (menu_idx == 1U) {
         context_menu_items_ = {
-            ContextMenuItem::Check("Show Left Sidebar", kCmdToggleSidebar, sidebar_visible_),
-            ContextMenuItem::Check("Show Bottom Inspector", kCmdToggleInspector, inspector_open_),
+            ContextMenuItem::Check("Sidebar", kCmdToggleSidebar, sidebar_visible_),
+            ContextMenuItem::Check("Inspector", kCmdToggleInspector, inspector_open_),
             ContextMenuItem::Separator(),
-            ContextMenuItem::Check("Theme: System", kCmdThemeSystem,
+            ContextMenuItem::Check("System", kCmdThemeSystem,
                                    settings_.theme_mode == ThemeMode::System),
-            ContextMenuItem::Check("Theme: Dark", kCmdThemeDark,
+            ContextMenuItem::Check("Dark", kCmdThemeDark,
                                    settings_.theme_mode == ThemeMode::Dark),
-            ContextMenuItem::Check("Theme: Light", kCmdThemeLight,
+            ContextMenuItem::Check("Light", kCmdThemeLight,
                                    settings_.theme_mode == ThemeMode::Light),
         };
     } else if (menu_idx == 2U) {
         context_menu_items_ = {
-            ContextMenuItem::Action("Add Device by IP...", kCmdAddByIp, IconId::Plus),
-            ContextMenuItem::Action("My QR Code...", kCmdShowQr, IconId::QrCode),
-            ContextMenuItem::Action("Refresh Nearby", kCmdRefresh, IconId::Refresh),
-            ContextMenuItem::Action("Pair Selected", kCmdPair, IconId::Shield),
+            ContextMenuItem::Action("Add Device...", kCmdAddByIp, IconId::Plus),
+            ContextMenuItem::Action("QR Code...", kCmdShowQr, IconId::QrCode),
+            ContextMenuItem::Action("Web Share...", kCmdWebShare, IconId::Globe),
+            ContextMenuItem::Action("Refresh", kCmdRefresh, IconId::Refresh),
+            ContextMenuItem::Action("Pair", kCmdPair, IconId::Shield),
             ContextMenuItem::Separator(),
             ContextMenuItem::Action("Settings...", kCmdSettings, IconId::Settings),
         };
@@ -583,6 +655,9 @@ void PigeonApp::ExecuteMenuCommand(int cmd_id) {
     case kCmdShowQr:
         OpenQrCodeWindow();
         break;
+    case kCmdWebShare:
+        OpenWebShareWindow();
+        break;
     case kCmdRefresh:
         session_.TriggerDiscoveryRefresh();
         break;
@@ -633,40 +708,64 @@ void PigeonApp::ExecuteMenuCommand(int cmd_id) {
     }
 }
 
-void PigeonApp::TriggerSendFiles(std::optional<std::size_t> peer_idx) {
+bool PigeonApp::IsPeerSelected(const Fingerprint& fp) const noexcept {
+    return std::find(selected_peer_fps_.begin(), selected_peer_fps_.end(), fp) !=
+           selected_peer_fps_.end();
+}
+
+std::vector<PeerSnapshot>
+PigeonApp::ResolveTargetPeers(std::optional<std::size_t> peer_idx) const {
+    std::vector<PeerSnapshot> out;
     if (!snapshot_) {
-        return;
+        return out;
     }
     const auto peers = FilteredPeers(*snapshot_);
-    const auto idx = peer_idx.has_value() ? peer_idx : selected_row_;
-    if (!idx.has_value() || *idx >= peers.size()) {
+    if (peer_idx.has_value()) {
+        if (*peer_idx < peers.size()) {
+            out.push_back(*peers[*peer_idx]);
+        }
+        return out;
+    }
+    if (!selected_peer_fps_.empty()) {
+        for (const auto* p : peers) {
+            if (IsPeerSelected(p->fingerprint)) {
+                out.push_back(*p);
+            }
+        }
+        if (!out.empty()) {
+            return out;
+        }
+    }
+    if (selected_row_.has_value() && *selected_row_ < peers.size()) {
+        out.push_back(*peers[*selected_row_]);
+    }
+    return out;
+}
+
+void PigeonApp::TriggerSendFiles(std::optional<std::size_t> peer_idx) {
+    const auto targets = ResolveTargetPeers(peer_idx);
+    if (targets.empty()) {
         return;
     }
     auto paths = Win32Window::OpenFilesDialog(window_.Hwnd());
     if (paths.empty()) {
         return;
     }
-    const auto& p = *peers[*idx];
-    (void)session_.SendFiles(p.endpoint, p.fingerprint, p.device_name, std::move(paths));
+    (void)session_.SendFilesToPeers(targets, paths);
     active_section_ = SidebarSection::Transfers;
     selected_row_ = 0U;
 }
 
 void PigeonApp::TriggerSendFolder(std::optional<std::size_t> peer_idx) {
-    if (!snapshot_) {
-        return;
-    }
-    const auto peers = FilteredPeers(*snapshot_);
-    const auto idx = peer_idx.has_value() ? peer_idx : selected_row_;
-    if (!idx.has_value() || *idx >= peers.size()) {
+    const auto targets = ResolveTargetPeers(peer_idx);
+    if (targets.empty()) {
         return;
     }
     auto folder = Win32Window::BrowseFolderDialog(window_.Hwnd(), L"Select Folder to Send");
     if (!folder.has_value()) {
         return;
     }
-    const auto& p = *peers[*idx];
-    (void)session_.SendFiles(p.endpoint, p.fingerprint, p.device_name, {*folder});
+    (void)session_.SendFilesToPeers(targets, {*folder});
     active_section_ = SidebarSection::Transfers;
     selected_row_ = 0U;
 }

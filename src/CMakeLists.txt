@@ -4,6 +4,7 @@ if(WIN32)
         platform/socket_win32.cpp
         platform/poller_win32.cpp
         platform/file_win32.cpp
+        platform/file_io.cpp
         platform/network_interface_win32.cpp
         platform/thread_pool.cpp
     )
@@ -13,6 +14,7 @@ else()
         platform/socket_posix.cpp
         platform/poller_epoll.cpp
         platform/file_posix.cpp
+        platform/file_io.cpp
         platform/network_interface_posix.cpp
         platform/thread_pool.cpp
     )
@@ -45,6 +47,8 @@ add_library(pigeon_core STATIC
     transfer/file_sink.cpp
     transfer/sender.cpp
     transfer/receiver.cpp
+    transfer/checkpoint_codec.cpp
+    transfer/resume_store.cpp
     discovery/discovery_codec.cpp
     discovery/peer_registry.cpp
     discovery/discovery_service.cpp
@@ -55,7 +59,15 @@ add_library(pigeon_core STATIC
     trust/qr_code.cpp
     session/settings.cpp
     session/history_store.cpp
+    session/pending_queue_store.cpp
     session/session.cpp
+    session/session_incoming.cpp
+    session/session_pairing.cpp
+    session/session_send.cpp
+    web/cloudflare_tunnel.cpp
+    web/http_codec.cpp
+    web/web_share_html.cpp
+    web/web_share_server.cpp
 )
 target_compile_features(pigeon_core PUBLIC cxx_std_23)
 if(NOT MSVC)
@@ -82,13 +94,16 @@ target_link_libraries(pigeon_core
         $<$<BOOL:${WIN32}>:crypt32>
         $<$<BOOL:${WIN32}>:shell32>
         $<$<BOOL:${WIN32}>:ole32>
+        $<$<BOOL:${WIN32}>:winhttp>
 )
 
 if(ANDROID)
     add_library(pigeon SHARED
         jni/pigeon_jni.cpp
+        jni/jni_json.cpp
     )
     target_compile_features(pigeon PRIVATE cxx_std_23)
+    target_compile_options(pigeon PRIVATE $<$<CONFIG:Release>:-fvisibility=hidden>)
     target_include_directories(pigeon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(pigeon
         PRIVATE
@@ -101,6 +116,8 @@ endif()
 if(NOT ANDROID)
     add_executable(pigeon_cli
         cli/main.cpp
+        cli/cli_bench.cpp
+        cli/cli_web.cpp
     )
     target_link_libraries(pigeon_cli
         PRIVATE
@@ -112,14 +129,11 @@ if(NOT ANDROID)
     add_library(pigeon_ui_layout STATIC
         ui/layout/theme.cpp
         ui/layout/ui_state.cpp
-        ui/layout/yoga_node.cpp
         ui/layout/widget_state.cpp
     )
     target_compile_features(pigeon_ui_layout PUBLIC cxx_std_23)
     target_include_directories(pigeon_ui_layout PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(pigeon_ui_layout
-        PUBLIC
-            yogacore
         PRIVATE
             pigeon_core
             pigeon_warnings
@@ -129,6 +143,8 @@ if(NOT ANDROID)
     if(WIN32 AND PIGEON_HAS_SKIA)
         add_executable(pigeon WIN32
             ui/platform/win32_window.cpp
+            ui/platform/win32_tray.cpp
+            ui/platform/win32_shell.cpp
             ui/platform/d3d12_skia_backend.cpp
             ui/platform/windows_integration.cpp
             ui/platform/windows_toast.cpp
@@ -138,6 +154,7 @@ if(NOT ANDROID)
             ui/dialogs/pair_device_dialog.cpp
             ui/dialogs/add_device_dialog.cpp
             ui/dialogs/qr_code_dialog.cpp
+            ui/dialogs/web_share_dialog.cpp
             ui/dialogs/send_files_dialog.cpp
             ui/dialogs/send_text_dialog.cpp
             ui/dialogs/settings_dialog.cpp

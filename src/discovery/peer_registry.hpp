@@ -40,7 +40,6 @@ public:
     bool PruneExpired(std::chrono::steady_clock::time_point now);
 
     [[nodiscard]] std::vector<PeerInfo> ListPeers() const;
-    [[nodiscard]] std::optional<PeerInfo> FindByFingerprint(const Fingerprint& fp) const;
 
 private:
     Fingerprint self_fingerprint_{};

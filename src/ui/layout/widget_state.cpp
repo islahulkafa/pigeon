@@ -167,6 +167,61 @@ void TextInputState::MoveEnd(bool extend_selection) noexcept {
     }
 }
 
+bool TextInputState::HandleKey(std::uint32_t vk, bool ctrl, bool shift,
+                               const std::function<std::string()>& get_clip,
+                               const std::function<void(std::string_view)>& set_clip) {
+    // Win32 virtual key constants kept numeric so pigeon_ui_layout stays platform-neutral.
+    constexpr std::uint32_t kVkBack = 0x08;
+    constexpr std::uint32_t kVkEnd = 0x23;
+    constexpr std::uint32_t kVkHome = 0x24;
+    constexpr std::uint32_t kVkLeft = 0x25;
+    constexpr std::uint32_t kVkRight = 0x27;
+    constexpr std::uint32_t kVkDelete = 0x2E;
+
+    if (ctrl) {
+        if (vk == 'A') {
+            SelectAll();
+            return true;
+        }
+        if (vk == 'C' && set_clip && HasSelection()) {
+            set_clip(SelectedText());
+            return true;
+        }
+        if (vk == 'X' && set_clip && HasSelection()) {
+            set_clip(SelectedText());
+            DeleteSelection();
+            return true;
+        }
+        if (vk == 'V' && get_clip) {
+            InsertText(get_clip());
+            return true;
+        }
+        return false;
+    }
+    switch (vk) {
+    case kVkBack:
+        Backspace();
+        return true;
+    case kVkDelete:
+        DeleteForward();
+        return true;
+    case kVkLeft:
+        MoveLeft(shift);
+        return true;
+    case kVkRight:
+        MoveRight(shift);
+        return true;
+    case kVkHome:
+        MoveHome(shift);
+        return true;
+    case kVkEnd:
+        MoveEnd(shift);
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ScrollState::SetBounds(float content_h, float viewport_h) noexcept {
     content_height = std::max(0.0F, content_h);
     viewport_height = std::max(0.0F, viewport_h);
@@ -175,60 +230,15 @@ void ScrollState::SetBounds(float content_h, float viewport_h) noexcept {
 
 void ScrollState::ScrollBy(float delta_y) noexcept {
     offset_y += delta_y;
-    target_offset_y = offset_y;
     Clamp();
-}
-
-void ScrollState::SmoothScrollBy(float delta_y, bool animate) noexcept {
-    if (!animate) {
-        ScrollBy(delta_y);
-        return;
-    }
-    target_offset_y = std::clamp(target_offset_y + delta_y, 0.0F, MaxScroll());
-}
-
-bool ScrollState::StepAnimation(float dt_sec, bool animate) noexcept {
-    Clamp();
-    if (!animate) {
-        offset_y = target_offset_y;
-        return false;
-    }
-    const float diff = target_offset_y - offset_y;
-    if (std::abs(diff) <= 0.4F) {
-        offset_y = target_offset_y;
-        return false;
-    }
-    const float clamped = std::clamp(dt_sec, 0.0F, 0.05F);
-    const float alpha = 1.0F - std::exp(-24.0F * clamped);
-    offset_y += diff * alpha;
-    Clamp();
-    return std::abs(target_offset_y - offset_y) > 0.4F;
 }
 
 void ScrollState::Clamp() noexcept {
-    const float max_s = MaxScroll();
-    offset_y = std::clamp(offset_y, 0.0F, max_s);
-    target_offset_y = std::clamp(target_offset_y, 0.0F, max_s);
-}
-
-bool ScrollState::IsAnimating() const noexcept {
-    return std::abs(target_offset_y - offset_y) > 0.4F;
+    offset_y = std::clamp(offset_y, 0.0F, MaxScroll());
 }
 
 float ScrollState::MaxScroll() const noexcept {
     return std::max(0.0F, content_height - viewport_height);
-}
-
-UiRect ScrollState::ScrollbarThumbRect(UiRect track) const noexcept {
-    if (content_height <= viewport_height || viewport_height <= 0.0F || track.h <= 0.0F) {
-        return {};
-    }
-    const float ratio = std::clamp(viewport_height / content_height, 0.05F, 1.0F);
-    const float thumb_h = std::max(24.0F, track.h * ratio);
-    const float max_s = MaxScroll();
-    const float pos_ratio = max_s > 0.0F ? (offset_y / max_s) : 0.0F;
-    const float thumb_y = track.y + (track.h - thumb_h) * pos_ratio;
-    return UiRect{track.x, thumb_y, track.w, thumb_h};
 }
 
 void SplitPaneState::BeginDrag(float pointer_y) noexcept {
@@ -337,23 +347,6 @@ bool CycleTextInputFocus(std::span<TextInputState* const> inputs, bool reverse) 
         return true;
     }
     return false;
-}
-
-std::string FormatBytes(std::uint64_t bytes) {
-    constexpr double kKb = 1024.0;
-    constexpr double kMb = kKb * 1024.0;
-    constexpr double kGb = kMb * 1024.0;
-    const auto d = static_cast<double>(bytes);
-    if (d >= kGb) {
-        return std::format("{:.2f} GiB", d / kGb);
-    }
-    if (d >= kMb) {
-        return std::format("{:.1f} MiB", d / kMb);
-    }
-    if (d >= kKb) {
-        return std::format("{:.1f} KiB", d / kKb);
-    }
-    return std::format("{} B", bytes);
 }
 
 std::string FormatSpeed(double bytes_per_sec) {

@@ -347,6 +347,23 @@ object PigeonIcons {
             }
         }
     }
+
+    val Globe: ImageVector by lazy {
+        strokeIcon("Globe") {
+            strokePath {
+                moveTo(12f, 3f)
+                arcTo(9f, 9f, 0f, true, true, 12f, 21f)
+                arcTo(9f, 9f, 0f, true, true, 12f, 3f)
+                moveTo(12f, 3f)
+                arcTo(4.2f, 9f, 0f, true, true, 12f, 21f)
+                arcTo(4.2f, 9f, 0f, true, true, 12f, 3f)
+                moveTo(3.3f, 9.5f)
+                horizontalLineTo(20.7f)
+                moveTo(3.3f, 14.5f)
+                horizontalLineTo(20.7f)
+            }
+        }
+    }
 }
 
 @Composable

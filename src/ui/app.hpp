@@ -7,14 +7,14 @@
 #include "ui/dialogs/incoming_request_dialog.hpp"
 #include "ui/dialogs/pair_device_dialog.hpp"
 #include "ui/dialogs/qr_code_dialog.hpp"
+#include "ui/dialogs/web_share_dialog.hpp"
 #include "ui/dialogs/send_files_dialog.hpp"
 #include "ui/dialogs/send_text_dialog.hpp"
 #include "ui/dialogs/settings_dialog.hpp"
-#include "ui/layout/animation.hpp"
 #include "ui/layout/theme.hpp"
 #include "ui/layout/ui_state.hpp"
 #include "ui/layout/widget_state.hpp"
-#include "ui/layout/yoga_node.hpp"
+#include "ui/layout/window_layout.hpp"
 #include "ui/platform/d3d12_skia_backend.hpp"
 #include "ui/platform/win32_window.hpp"
 #include "ui/platform/windows_integration.hpp"
@@ -100,6 +100,9 @@ private:
     void TriggerCopySelectedText(bool open_url = false);
     void TriggerPairSelected();
     void TriggerCancelSelected();
+    [[nodiscard]] std::vector<PeerSnapshot> ResolveTargetPeers(
+        std::optional<std::size_t> peer_idx = std::nullopt) const;
+    [[nodiscard]] bool IsPeerSelected(const Fingerprint& fp) const noexcept;
 
     bool EnsureSecondaryHost(SecondaryHost& host, const std::wstring& title, int width, int height,
                              Win32Callbacks callbacks, bool resizable, bool owned_by_main = true);
@@ -108,12 +111,16 @@ private:
     void OpenPairDialog(const PendingRequestSnapshot& req);
     void OpenAddDeviceWindow();
     void OpenQrCodeWindow();
+    void OpenWebShareWindow();
     void OpenSendFilesWindow(std::vector<std::filesystem::path> paths);
     void OpenSettingsWindow();
     void OpenAboutWindow();
 
     void ApplyThemeMode(ThemeMode mode);
     void ApplyTheme(bool dark);
+    void UpdateCursorBlinkTimer() noexcept;
+    [[nodiscard]] bool AnyTextInputFocused() const noexcept;
+    [[nodiscard]] std::array<SecondaryHost*, 9> AllSecondaryHosts() noexcept;
     void SaveUiStateNow() const noexcept;
     [[nodiscard]] std::optional<std::size_t> HitTestTableRow(float lx, float ly) const noexcept;
     [[nodiscard]] std::vector<const PeerSnapshot*> FilteredPeers(const SessionSnapshot& snap) const;
@@ -140,10 +147,10 @@ private:
     bool inspector_open_{true};
     SplitPaneState split_;
     ScrollState table_scroll_;
-    ScrollState inspector_scroll_;
     TextInputState search_input_;
 
     std::optional<std::size_t> selected_row_;
+    std::vector<Fingerprint> selected_peer_fps_;
     std::optional<std::size_t> last_click_row_;
     std::chrono::steady_clock::time_point last_click_time_{};
     std::optional<std::size_t> drop_hover_row_;
@@ -152,6 +159,10 @@ private:
     float mouse_x_{0.0F};
     float mouse_y_{0.0F};
     bool cursor_visible_{true};
+    bool cursor_timer_running_{false};
+    TaskbarProgressMode last_taskbar_mode_{TaskbarProgressMode::None};
+    std::uint64_t last_taskbar_done_{0};
+    std::uint64_t last_taskbar_total_{0};
 
     SkRect menubar_rect_{};
     SkRect toolbar_rect_{};
@@ -179,6 +190,8 @@ private:
     std::uint64_t active_prompt_request_id_{0};
     std::uint64_t last_notified_request_id_{0};
     std::uint64_t last_auto_copy_seq_{0};
+    std::uint64_t last_clipboard_sync_seq_{0};
+    std::optional<Sha256Digest> last_applied_clip_hash_;
     std::unordered_map<std::uint64_t, TransferStatus> notified_transfer_states_;
     SecondaryHost incoming_host_;
     IncomingRequestDialog incoming_dialog_;
@@ -188,6 +201,8 @@ private:
     AddDeviceDialog add_device_dialog_;
     SecondaryHost qr_host_;
     QrCodeDialog qr_dialog_;
+    SecondaryHost web_share_host_;
+    WebShareDialog web_share_dialog_;
     SecondaryHost send_files_host_;
     SendFilesDialog send_files_dialog_;
     SecondaryHost send_text_host_;

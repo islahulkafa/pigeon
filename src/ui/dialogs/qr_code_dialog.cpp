@@ -53,12 +53,12 @@ void QrCodeDialog::RebuildQr() {
         return;
     }
     const std::size_t idx = std::min(iface_dropdown_.selected_index, entries_.size() - 1U);
-    current_uri_ =
-        FormatConnectUri(Endpoint{entries_[idx].ip, tcp_port_}, self_fp_, device_name_);
-    if (auto res = GenerateQrCode(current_uri_); res.has_value()) {
-        qr_ = std::move(*res);
+    if (auto res = FormatConnectUri(Endpoint{entries_[idx].ip, tcp_port_}, self_fp_, device_name_);
+        !res.empty()) {
+        current_uri_ = std::move(res);
+        qr_.Build(current_uri_);
     } else {
-        qr_ = QrCode{};
+        qr_ = CachedQrCode{};
     }
 }
 
@@ -93,40 +93,14 @@ void QrCodeDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& font
     const SkRect card_r =
         SkRect::MakeXYWH(body.x + (body.w - card_sz) * 0.5F, y, card_sz, card_sz);
 
-    SkPaint white_p;
-    white_p.setColor(SK_ColorWHITE);
-    canvas->drawRRect(SkRRect::MakeRectXY(card_r, 6.0F, 6.0F), white_p);
-
-    if (qr_.size > 0) {
-        const float quiet = 12.0F;
-        const float inner = std::max(40.0F, card_sz - 2.0F * quiet);
-        const int mod_px = std::max(1, static_cast<int>(inner) / qr_.size);
-        const float qr_px = static_cast<float>(mod_px * qr_.size);
-        const float ox = std::floor(card_r.centerX() - qr_px * 0.5F);
-        const float oy = std::floor(card_r.centerY() - qr_px * 0.5F);
-
-        SkPaint dark_p;
-        dark_p.setAntiAlias(false);
-        dark_p.setColor(SK_ColorBLACK);
-        for (int my = 0; my < qr_.size; ++my) {
-            for (int mx = 0; mx < qr_.size; ++mx) {
-                if (qr_.At(mx, my)) {
-                    canvas->drawRect(SkRect::MakeXYWH(ox + static_cast<float>(mx * mod_px),
-                                                      oy + static_cast<float>(my * mod_px),
-                                                      static_cast<float>(mod_px),
-                                                      static_cast<float>(mod_px)),
-                                     dark_p);
-                }
-            }
-        }
-    }
+    qr_.Draw(canvas, card_r, palette);
 
     DrawClassicDialogFooter(canvas, w, h, palette);
     const auto [primary_ui, cancel_ui] = ComputeDialogFooterButtons(w, h, 108.0F, 88.0F);
     copy_rect_ = ToSkRect(primary_ui);
     close_rect_ = ToSkRect(cancel_ui);
 
-    DrawToolbarButton(canvas, copy_rect_, copied_feedback_ ? "Copied" : "Copy Link", font_body,
+    DrawToolbarButton(canvas, copy_rect_, copied_feedback_ ? "Copied" : "Copy link", font_body,
                       palette, copy_rect_.contains(mouse_x_, mouse_y_), false, true, true, false);
     DrawToolbarButton(canvas, close_rect_, "Close", font_body, palette,
                       close_rect_.contains(mouse_x_, mouse_y_), false, true, false, false);

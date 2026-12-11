@@ -2,16 +2,17 @@ package app.pigeon.ui.sheets
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.util.Size as AndroidSize
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,8 +24,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -46,8 +45,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -59,17 +56,14 @@ import app.pigeon.PigeonUiSnapshot
 import app.pigeon.formatConnectUri
 import app.pigeon.formatFingerprintGroups
 import app.pigeon.ui.components.PigeonPrimaryButton
+import app.pigeon.ui.components.QrCodeCard
+import app.pigeon.ui.components.SegmentedTabBar
 import app.pigeon.ui.theme.MonoTextStyle
 import app.pigeon.ui.theme.PigeonPalette
-import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
-import com.google.zxing.EncodeHintType
 import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.common.BitMatrix
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
-import com.google.zxing.qrcode.QRCodeWriter
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,36 +93,14 @@ fun QrConnectSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(palette.bgElevated)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                listOf("Scan", "My Code").forEachIndexed { idx, label ->
-                    val selected = activeTab == idx
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (selected) palette.accent else Color.Transparent)
-                            .clickable {
-                                errorMsg = null
-                                activeTab = idx
-                            }
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) palette.textOnAccent else palette.textSecondary,
-                        )
-                    }
-                }
-            }
+            SegmentedTabBar(
+                labels = listOf("Scan", "My Code"),
+                selectedIndex = activeTab,
+                onSelect = {
+                    errorMsg = null
+                    activeTab = it
+                },
+            )
 
             Spacer(Modifier.height(16.dp))
 
@@ -146,7 +118,7 @@ fun QrConnectSheet(
                         if (text.startsWith("pigeon://")) {
                             onScannedUri(text)
                         } else {
-                            errorMsg = "Clipboard does not contain a pigeon:// link"
+                            errorMsg = "No link in clipboard"
                         }
                     },
                     errorMsg = errorMsg,
@@ -209,7 +181,17 @@ private fun QrScannerTab(
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+                    var yBuffer = ByteArray(0)
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                AndroidSize(640, 480),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            )
+                        )
+                        .build()
                     val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                     analysis.setAnalyzer(analysisExecutor) { image ->
@@ -217,10 +199,13 @@ private fun QrScannerTab(
                             if (scanLocked) return@setAnalyzer
                             val plane = image.planes.firstOrNull() ?: return@setAnalyzer
                             val buf = plane.buffer
-                            val bytes = ByteArray(buf.remaining())
-                            buf.get(bytes)
+                            val remaining = buf.remaining()
+                            if (yBuffer.size < remaining) {
+                                yBuffer = ByteArray(remaining)
+                            }
+                            buf.get(yBuffer, 0, remaining)
                             val source = PlanarYUVLuminanceSource(
-                                bytes,
+                                yBuffer,
                                 plane.rowStride,
                                 image.height,
                                 0,
@@ -276,7 +261,7 @@ private fun QrScannerTab(
                 modifier = Modifier.fillMaxSize(),
             )
             Text(
-                text = "Point camera at a Pigeon QR code",
+                text = "Point camera at QR code",
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.White,
                 modifier = Modifier
@@ -297,13 +282,13 @@ private fun QrScannerTab(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = "Camera permission is required to scan QR codes.",
+                text = "Camera access needed to scan QR codes",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.textPrimary,
             )
             Spacer(Modifier.height(12.dp))
             PigeonPrimaryButton(
-                text = "Grant Camera Permission",
+                text = "Allow Camera",
                 onClick = { permLauncher.launch(Manifest.permission.CAMERA) },
             )
         }
@@ -324,7 +309,7 @@ private fun QrScannerTab(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
     ) {
-        Text("Paste pigeon:// link", color = palette.textPrimary)
+        Text("Paste Link", color = palette.textPrimary)
     }
 }
 
@@ -345,7 +330,6 @@ private fun MyQrCodeTab(
     val uri = remember(chosen, snap.tcpPort, snap.fingerprint, snap.deviceName) {
         formatConnectUri(chosen.ip, snap.tcpPort, snap.fingerprint, snap.deviceName)
     }
-    val matrix = remember(uri) { encodeQrMatrix(uri) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -373,32 +357,7 @@ private fun MyQrCodeTab(
             Spacer(Modifier.height(10.dp))
         }
 
-        Box(
-            modifier = Modifier
-                .size(232.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.White)
-                .padding(16.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (matrix != null) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val count = matrix.width
-                    val cell = size.width / count.toFloat()
-                    for (y in 0 until count) {
-                        for (x in 0 until count) {
-                            if (matrix.get(x, y)) {
-                                drawRect(
-                                    color = Color.Black,
-                                    topLeft = Offset(x * cell, y * cell),
-                                    size = Size(cell + 0.5f, cell + 0.5f),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        QrCodeCard(payload = uri, size = 232.dp)
 
         Spacer(Modifier.height(12.dp))
         Text(
@@ -421,14 +380,4 @@ private fun MyQrCodeTab(
             modifier = Modifier.fillMaxWidth(),
         )
     }
-}
-
-private fun encodeQrMatrix(text: String): BitMatrix? {
-    return runCatching {
-        val hints = mapOf(
-            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-            EncodeHintType.MARGIN to 0,
-        )
-        QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0, hints)
-    }.getOrNull()
 }

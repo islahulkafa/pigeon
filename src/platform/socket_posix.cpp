@@ -130,15 +130,6 @@ Result<void> NativeSocket::SetBroadcast(bool enabled) {
     return {};
 }
 
-Result<void> NativeSocket::SetIpv6Only(bool enabled) {
-    int val = enabled ? 1 : 0;
-    if (::setsockopt(ToFd(handle_), IPPROTO_IPV6, IPV6_V6ONLY, &val, sizeof(val)) < 0) {
-        return MakeError(ErrorCode::NetworkError,
-                         std::format("IPV6_V6ONLY failed (errno {})", errno));
-    }
-    return {};
-}
-
 Result<void> NativeSocket::SetNoDelay(bool enabled) {
     int val = enabled ? 1 : 0;
     if (::setsockopt(ToFd(handle_), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) < 0) {
@@ -243,20 +234,6 @@ Result<void> NativeSocket::SetMulticastLoopV4(bool enabled) {
     if (::setsockopt(ToFd(handle_), IPPROTO_IP, IP_MULTICAST_LOOP, &val, sizeof(val)) < 0) {
         return MakeError(ErrorCode::NetworkError,
                          std::format("IP_MULTICAST_LOOP failed (errno {})", errno));
-    }
-    return {};
-}
-
-Result<void> NativeSocket::JoinMulticastV6(const IpAddress& group) {
-    if (!group.IsV6()) {
-        return MakeError(ErrorCode::InvalidArgument, "Multicast group must be IPv6");
-    }
-    ipv6_mreq mreq{};
-    std::memcpy(&mreq.ipv6mr_multiaddr, group.AsV6().data(), 16);
-    mreq.ipv6mr_interface = 0;
-    if (::setsockopt(ToFd(handle_), IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-        return MakeError(ErrorCode::NetworkError,
-                         std::format("IPV6_ADD_MEMBERSHIP failed (errno {})", errno));
     }
     return {};
 }
@@ -397,30 +374,6 @@ Result<Endpoint> NativeSocket::LocalEndpoint() const {
         return MakeError(ErrorCode::NetworkError, "Unsupported socket family");
     }
     return *ep;
-}
-
-Result<Endpoint> NativeSocket::RemoteEndpoint() const {
-    sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
-    if (::getpeername(ToFd(handle_), reinterpret_cast<sockaddr*>(&ss), &len) < 0) {
-        return MakeError(ErrorCode::NetworkError,
-                         std::format("getpeername failed (errno {})", errno));
-    }
-    const auto ep = FromSockAddr(ss);
-    if (!ep) {
-        return MakeError(ErrorCode::NetworkError, "Unsupported socket family");
-    }
-    return *ep;
-}
-
-Result<int> NativeSocket::GetSocketError() const {
-    int err_val = 0;
-    socklen_t opt_len = sizeof(err_val);
-    if (::getsockopt(ToFd(handle_), SOL_SOCKET, SO_ERROR, &err_val, &opt_len) < 0) {
-        return MakeError(ErrorCode::NetworkError,
-                         std::format("getsockopt(SO_ERROR) failed (errno {})", errno));
-    }
-    return err_val;
 }
 
 } // namespace pigeon

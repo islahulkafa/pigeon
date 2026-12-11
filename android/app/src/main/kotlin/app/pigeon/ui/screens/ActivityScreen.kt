@@ -30,24 +30,30 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.pigeon.HistoryItem
+import app.pigeon.PersistedAndroidSend
 import app.pigeon.TransferItem
 import app.pigeon.formatBytes
+import app.pigeon.formatCount
+import app.pigeon.formatEta
+import app.pigeon.isHttpUrl
 import app.pigeon.ui.components.LinearProgressTrack
 import app.pigeon.ui.components.PigeonSurfaceCard
 import app.pigeon.ui.components.SectionHeaderRow
 import app.pigeon.ui.icons.PigeonIcons
-import app.pigeon.ui.sheets.isHttpUrl
 import app.pigeon.ui.theme.MonoTextStyle
 import app.pigeon.ui.theme.PigeonPalette
 
 @Composable
 fun ActivityScreen(
     transfers: List<TransferItem>,
+    restoredSends: List<PersistedAndroidSend> = emptyList(),
     history: List<HistoryItem>,
     onCancelTransfer: (Long) -> Unit,
     onPauseTransfer: (Long) -> Unit = {},
     onResumeTransfer: (Long) -> Unit = {},
     onRetryTransfer: (Long) -> Unit = {},
+    onResumeRestored: (PersistedAndroidSend) -> Unit = {},
+    onDismissRestored: (Long) -> Unit = {},
     onClearHistory: () -> Unit,
     onOpenUri: (String) -> Unit,
     onCopyText: (String) -> Unit,
@@ -56,7 +62,7 @@ fun ActivityScreen(
 ) {
     val palette = PigeonPalette.current
 
-    if (transfers.isEmpty() && history.isEmpty()) {
+    if (transfers.isEmpty() && restoredSends.isEmpty() && history.isEmpty()) {
         Box(
             modifier = modifier
                 .fillMaxSize()
@@ -80,15 +86,9 @@ fun ActivityScreen(
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "No transfers yet",
+                    text = "No transfers",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.textPrimary,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Active and completed file transfers appear here.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
                 )
             }
         }
@@ -100,6 +100,43 @@ fun ActivityScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (restoredSends.isNotEmpty()) {
+            item(key = "restored_header") {
+                SectionHeaderRow(title = "Interrupted sends", trailing = "${restoredSends.size}")
+            }
+            items(restoredSends, key = { "restored_${it.id}" }) { item ->
+                PigeonSurfaceCard(contentPadding = 14.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Send to ${item.peerName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "${item.fileCount} files, ${formatBytes(item.totalBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary,
+                            )
+                        }
+                        TextButton(onClick = { onResumeRestored(item) }) {
+                            Text("Resume", color = palette.accent)
+                        }
+                        TextButton(onClick = { onDismissRestored(item.id) }) {
+                            Text("Dismiss", color = palette.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+
         if (transfers.isNotEmpty()) {
             item(key = "active_header") {
                 SectionHeaderRow(title = "Active", trailing = "${transfers.size}")
@@ -127,23 +164,14 @@ fun ActivityScreen(
                     },
                 )
             }
-            item(key = "history_group") {
+            items(history, key = { "hist_${it.id}" }) { h ->
                 PigeonSurfaceCard(contentPadding = 0.dp) {
-                    history.forEachIndexed { index, h ->
-                        HistoryRow(
-                            item = h,
-                            onOpenUri = onOpenUri,
-                            onCopyText = onCopyText,
-                            onOpenUrl = onOpenUrl,
-                        )
-                        if (index < history.lastIndex) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                                thickness = 1.dp,
-                                color = palette.borderSubtle,
-                            )
-                        }
-                    }
+                    HistoryRow(
+                        item = h,
+                        onOpenUri = onOpenUri,
+                        onCopyText = onCopyText,
+                        onOpenUrl = onOpenUrl,
+                    )
                 }
             }
         }
@@ -376,7 +404,7 @@ private fun HistoryRow(
                 )
             } else {
                 Text(
-                    text = "${item.fileCount} file(s), ${formatBytes(item.totalBytes)}",
+                    text = "${formatCount(item.fileCount, "file")}, ${formatBytes(item.totalBytes)}",
                     style = MonoTextStyle,
                     color = palette.textSecondary,
                 )
@@ -409,13 +437,6 @@ private fun statusColor(status: Int) = when (status) {
     3, 6 -> PigeonPalette.current.statusWarning
     4 -> PigeonPalette.current.textMuted
     else -> if (status == 0) PigeonPalette.current.textSecondary else PigeonPalette.current.statusError
-}
-
-fun formatEta(seconds: Long): String {
-    if (seconds < 0L) return ""
-    if (seconds < 60L) return "${seconds}s left"
-    if (seconds < 3600L) return "${seconds / 60L}m ${seconds % 60L}s left"
-    return "${seconds / 3600L}h ${(seconds % 3600L) / 60L}m left"
 }
 
 fun transferStatusText(status: Int): String = when (status) {

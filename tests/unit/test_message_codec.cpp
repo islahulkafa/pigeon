@@ -65,6 +65,26 @@ TEST(MessageCodecTest, RejectsOversizedAndMalformed) {
     pigeon::TextOfferMessage empty_txt{.sender_name = "Alice", .text = ""};
     EXPECT_FALSE(pigeon::EncodeMessage(empty_txt).has_value());
 
+    pigeon::ClipboardSyncMessage clip{
+        .sender_name = "Alice",
+        .content_sha256 = pigeon::Sha256Digest{0x42U},
+        .text = "https://example.com/sync",
+    };
+    auto clip_enc = pigeon::EncodeMessage(clip);
+    ASSERT_TRUE(clip_enc.has_value());
+    auto clip_dec = pigeon::DecodeMessage(*clip_enc);
+    ASSERT_TRUE(clip_dec.has_value());
+    ASSERT_TRUE(std::holds_alternative<pigeon::ClipboardSyncMessage>(*clip_dec));
+    EXPECT_EQ(std::get<pigeon::ClipboardSyncMessage>(*clip_dec), clip);
+
+    pigeon::ClipboardSyncMessage empty_clip{.sender_name = "Alice", .text = ""};
+    EXPECT_FALSE(pigeon::EncodeMessage(empty_clip).has_value());
+    pigeon::ClipboardSyncMessage huge_clip{
+        .sender_name = "Alice",
+        .text = std::string(pigeon::kMaxTextMessageBytes + 1U, 'a'),
+    };
+    EXPECT_FALSE(pigeon::EncodeMessage(huge_clip).has_value());
+
     EXPECT_TRUE(pigeon::IsHttpUrl("https://example.com/path?a=1"));
     EXPECT_TRUE(pigeon::IsHttpUrl("  http://192.168.1.10:8080/test\n"));
     EXPECT_FALSE(pigeon::IsHttpUrl("https://example.com two"));

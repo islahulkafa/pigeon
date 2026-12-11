@@ -271,4 +271,168 @@ TEST(SessionTwoNodesTest, SendTextPromptThenPairedAutoCopyAndHistoryReload) {
     EXPECT_EQ(reloaded.Entries().front().text_content, "paired clipboard payload");
 }
 
+TEST(SessionTwoNodesTest, TrustedClipboardSyncSilentAndLoopSuppressed) {
+    TempDir a_dir("clip_a");
+    TempDir b_dir("clip_b");
+
+    pigeon::SessionSettings sa;
+    sa.device_name = "NodeA";
+    sa.data_dir = a_dir.path / "data";
+    sa.download_dir = a_dir.path / "downloads";
+    sa.discovery_port = 0;
+    sa.loopback_only = true;
+
+    pigeon::SessionSettings sb;
+    sb.device_name = "NodeB";
+    sb.data_dir = b_dir.path / "data";
+    sb.download_dir = b_dir.path / "downloads";
+    sb.discovery_port = 0;
+    sb.loopback_only = true;
+
+    pigeon::Session node_a;
+    pigeon::Session node_b;
+    ASSERT_TRUE(node_a.Start(sa).has_value());
+    ASSERT_TRUE(node_b.Start(sb).has_value());
+
+    const auto b_fp = node_b.Identity().fingerprint;
+    const pigeon::Endpoint b_ep{pigeon::IpAddress::LoopbackV4(), node_b.Snapshot()->tcp_port};
+    ASSERT_TRUE(node_a.AddPeerByIp("127.0.0.1", b_ep.port, "NodeB", b_fp).has_value());
+
+    // Pair A and B
+    auto pair_a = node_a.RequestPair(b_ep, "NodeB", b_fp);
+    ASSERT_TRUE(pair_a.has_value());
+    std::uint64_t pair_b = 0;
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            for (const auto& r : node_b.Snapshot()->pending_requests) {
+                if (r.is_pair_request) {
+                    pair_b = r.request_id;
+                    return true;
+                }
+            }
+            return false;
+        },
+        std::chrono::seconds(5)));
+    node_a.RespondPair(*pair_a, true);
+    node_b.RespondPair(pair_b, true);
+    ASSERT_TRUE(WaitUntil([&]() { return !node_b.Snapshot()->trusted_devices.empty(); },
+                          std::chrono::seconds(5)));
+
+    // Enable clipboard sync on both
+    auto sa_on = node_a.Settings();
+    sa_on.clipboard_sync_enabled = true;
+    ASSERT_TRUE(node_a.UpdateSettings(sa_on).has_value());
+    auto sb_on = node_b.Settings();
+    sb_on.clipboard_sync_enabled = true;
+    ASSERT_TRUE(node_b.UpdateSettings(sb_on).has_value());
+
+    EXPECT_EQ(node_a.BroadcastClipboard("sync-text-123"), 1U);
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            const auto snap = node_b.Snapshot();
+            return snap->clipboard_sync_seq == 1U &&
+                   snap->clipboard_sync_text == "sync-text-123";
+        },
+        std::chrono::seconds(5)));
+
+    // Silent: zero transfers or history added
+    EXPECT_TRUE(node_b.Snapshot()->transfers.empty());
+    EXPECT_TRUE(node_b.Snapshot()->history.empty());
+
+    // Loop prevention: B broadcasting the exact same received text returns 0
+    EXPECT_EQ(node_b.BroadcastClipboard("sync-text-123"), 0U);
+
+    node_a.Stop();
+    node_b.Stop();
+}
+
+TEST(SessionTwoNodesTest, MultiPeerSendFanoutCompletesAllPeers) {
+    TempDir root("multi_peer");
+    pigeon::SessionSettings sa;
+    sa.device_name = "Sender";
+    sa.data_dir = root.path / "a_data";
+    sa.download_dir = root.path / "a_dl";
+    sa.discovery_port = 0;
+    sa.loopback_only = true;
+
+    pigeon::SessionSettings sb;
+    sb.device_name = "RecvB";
+    sb.data_dir = root.path / "b_data";
+    sb.download_dir = root.path / "b_dl";
+    sb.discovery_port = 0;
+    sb.loopback_only = true;
+
+    pigeon::SessionSettings sc;
+    sc.device_name = "RecvC";
+    sc.data_dir = root.path / "c_data";
+    sc.download_dir = root.path / "c_dl";
+    sc.discovery_port = 0;
+    sc.loopback_only = true;
+
+    const auto payload_path = root.path / "shared.txt";
+    {
+        std::ofstream ofs(payload_path, std::ios::binary);
+        ofs << "multi-peer-payload";
+    }
+
+    pigeon::Session node_a;
+    pigeon::Session node_b;
+    pigeon::Session node_c;
+    ASSERT_TRUE(node_a.Start(sa).has_value());
+    ASSERT_TRUE(node_b.Start(sb).has_value());
+    ASSERT_TRUE(node_c.Start(sc).has_value());
+
+    const auto b_snap = node_b.Snapshot();
+    const auto c_snap = node_c.Snapshot();
+    const std::vector<pigeon::PeerSnapshot> targets{
+        pigeon::PeerSnapshot{
+            .fingerprint = b_snap->self_fingerprint,
+            .device_name = "RecvB",
+            .endpoint = pigeon::Endpoint{pigeon::IpAddress::LoopbackV4(), b_snap->tcp_port},
+        },
+        pigeon::PeerSnapshot{
+            .fingerprint = c_snap->self_fingerprint,
+            .device_name = "RecvC",
+            .endpoint = pigeon::Endpoint{pigeon::IpAddress::LoopbackV4(), c_snap->tcp_port},
+        },
+    };
+
+    const auto ids = node_a.SendFilesToPeers(targets, {payload_path});
+    ASSERT_EQ(ids.size(), 2U);
+
+    // Accept on both B and C
+    std::atomic<bool> accepted_b{false};
+    std::atomic<bool> accepted_c{false};
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            if (!accepted_b.load()) {
+                for (const auto& r : node_b.Snapshot()->pending_requests) {
+                    node_b.RespondTransfer(r.request_id, pigeon::ReceiveDecision::Accept());
+                    accepted_b.store(true);
+                }
+            }
+            if (!accepted_c.load()) {
+                for (const auto& r : node_c.Snapshot()->pending_requests) {
+                    node_c.RespondTransfer(r.request_id, pigeon::ReceiveDecision::Accept());
+                    accepted_c.store(true);
+                }
+            }
+            const auto sb_now = node_b.Snapshot();
+            const auto sc_now = node_c.Snapshot();
+            const bool b_done = !sb_now->transfers.empty() &&
+                                sb_now->transfers[0].status == pigeon::TransferStatus::Completed;
+            const bool c_done = !sc_now->transfers.empty() &&
+                                sc_now->transfers[0].status == pigeon::TransferStatus::Completed;
+            return b_done && c_done;
+        },
+        std::chrono::seconds(10)));
+
+    EXPECT_TRUE(std::filesystem::exists(sb.download_dir / "shared.txt"));
+    EXPECT_TRUE(std::filesystem::exists(sc.download_dir / "shared.txt"));
+
+    node_a.Stop();
+    node_b.Stop();
+    node_c.Stop();
+}
+
 } // namespace

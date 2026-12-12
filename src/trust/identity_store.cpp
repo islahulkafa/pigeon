@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #include <dpapi.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace pigeon {
@@ -39,9 +41,16 @@ Result<DeviceIdentity> IdentityStore::CreateEphemeral() {
 }
 
 Result<DeviceIdentity> IdentityStore::LoadOrCreate(const std::filesystem::path& data_dir) {
-    const auto path = data_dir / "identity.dat";
     std::error_code ec;
+    std::filesystem::create_directories(data_dir, ec);
+#ifndef _WIN32
+    (void)::chmod(data_dir.c_str(), 0700);
+#endif
+    const auto path = data_dir / "identity.dat";
     if (std::filesystem::exists(path, ec)) {
+#ifndef _WIN32
+        (void)::chmod(path.c_str(), 0600);
+#endif
         auto blob = ReadWholeFile(path, 65536U);
         if (!blob) {
             return std::unexpected(blob.error());

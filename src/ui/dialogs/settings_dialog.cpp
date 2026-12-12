@@ -49,13 +49,16 @@ void InitSpeedLimitControl(std::uint64_t bps, DropdownState& dd, TextInputState&
 
 } // namespace
 
-void SettingsDialog::Open(const SessionSettings& current, bool start_with_windows,
-                          bool explorer_menu, PartialCacheStats partial_stats,
-                          std::function<void(SessionSettings, bool, bool)> on_save,
-                          std::function<std::optional<std::filesystem::path>()> on_browse_folder,
-                          std::function<PartialCacheStats()> on_clear_partial_cache) {
+void SettingsDialog::Open(
+    const SessionSettings& current, bool start_with_windows, bool explorer_menu,
+    PartialCacheStats partial_stats, SettingsDialogPlatformConfig platform_cfg,
+    std::function<void(SessionSettings, bool, bool)> on_save,
+    std::function<void(std::function<void(std::optional<std::filesystem::path>)>)>
+        on_browse_folder,
+    std::function<PartialCacheStats()> on_clear_partial_cache) {
     draft_ = current;
     partial_stats_ = partial_stats;
+    platform_cfg_ = std::move(platform_cfg);
     start_with_windows_ = start_with_windows;
     explorer_menu_ = explorer_menu;
     on_save_ = std::move(on_save);
@@ -64,7 +67,7 @@ void SettingsDialog::Open(const SessionSettings& current, bool start_with_window
     name_input_.placeholder = "Device Name";
     name_input_.SetText(current.device_name);
     name_input_.Focus(false);
-    dir_input_.placeholder = "Downloads\\Pigeon";
+    dir_input_.placeholder = platform_cfg_.download_dir_placeholder;
     dir_input_.SetText(PathToUtf8(current.download_dir));
     dir_input_.Blur();
 
@@ -134,14 +137,19 @@ void SettingsDialog::Render(SkCanvas* canvas, float w, float h, const SkFont& fo
     y += 28.0F;
 
     startup_check_rect_ = SkRect::MakeXYWH(body.x, y, body.w, 22.0F);
-    DrawCheckbox(canvas, startup_check_rect_, start_with_windows_,
-                 "Start minimized with Windows", font_body, palette);
+    DrawCheckbox(canvas, startup_check_rect_, start_with_windows_, platform_cfg_.startup_label,
+                 font_body, palette);
     y += 28.0F;
 
-    explorer_check_rect_ = SkRect::MakeXYWH(body.x, y, body.w, 22.0F);
-    DrawCheckbox(canvas, explorer_check_rect_, explorer_menu_,
-                 "Add to Explorer context menu", font_body, palette);
-    y += 32.0F;
+    if (platform_cfg_.show_context_menu_option) {
+        explorer_check_rect_ = SkRect::MakeXYWH(body.x, y, body.w, 22.0F);
+        DrawCheckbox(canvas, explorer_check_rect_, explorer_menu_,
+                     "Add to Explorer context menu", font_body, palette);
+        y += 32.0F;
+    } else {
+        explorer_check_rect_ = SkRect::MakeEmpty();
+        y += 4.0F;
+    }
 
     DrawTextBox(canvas, "Theme", font_small, palette.text_secondary,
                 SkRect::MakeXYWH(body.x, y, body.w, 16.0F));
@@ -303,9 +311,11 @@ void SettingsDialog::OnMouseButton(bool down, float x, float y) {
         recv_custom_input_.Focus(false);
     } else if (browse_rect_.contains(x, y)) {
         if (on_browse_) {
-            if (auto picked = on_browse_(); picked.has_value()) {
-                dir_input_.SetText(PathToUtf8(*picked));
-            }
+            on_browse_([this](std::optional<std::filesystem::path> picked) {
+                if (picked.has_value()) {
+                    dir_input_.SetText(PathToUtf8(*picked));
+                }
+            });
         }
     } else if (tray_check_rect_.contains(x, y)) {
         draft_.stay_discoverable_in_tray = !draft_.stay_discoverable_in_tray;
@@ -315,7 +325,7 @@ void SettingsDialog::OnMouseButton(bool down, float x, float y) {
         draft_.clipboard_sync_enabled = !draft_.clipboard_sync_enabled;
     } else if (startup_check_rect_.contains(x, y)) {
         start_with_windows_ = !start_with_windows_;
-    } else if (explorer_check_rect_.contains(x, y)) {
+    } else if (platform_cfg_.show_context_menu_option && explorer_check_rect_.contains(x, y)) {
         explorer_menu_ = !explorer_menu_;
     } else if (theme_rect_.contains(x, y)) {
         theme_dropdown_.open = true;

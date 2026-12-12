@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <format>
+#include <optional>
 #include <sstream>
 
 #ifdef _WIN32
@@ -19,6 +20,80 @@
 
 namespace pigeon {
 
+namespace {
+
+#if defined(__linux__) && !defined(__ANDROID__)
+[[nodiscard]] std::optional<std::filesystem::path> ReadEnvAbsolutePath(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return std::nullopt;
+    }
+    std::filesystem::path p(raw);
+    if (!p.is_absolute()) {
+        return std::nullopt;
+    }
+    return p;
+}
+
+[[nodiscard]] std::string_view TrimAscii(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+        sv.remove_suffix(1U);
+    }
+    return sv;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+ResolveXdgDownloadDirFromFile(const std::filesystem::path& home) {
+    const std::filesystem::path config_home =
+        ReadEnvAbsolutePath("XDG_CONFIG_HOME").value_or(home / ".config");
+    const std::filesystem::path dirs_file = config_home / "user-dirs.dirs";
+    std::error_code ec;
+    if (!std::filesystem::exists(dirs_file, ec)) {
+        return std::nullopt;
+    }
+    auto raw = ReadWholeFile(dirs_file, 65536U);
+    if (!raw) {
+        return std::nullopt;
+    }
+    const std::string text(reinterpret_cast<const char*>(raw->data()), raw->size());
+    std::istringstream iss(text);
+    std::string line;
+    constexpr std::string_view kKey = "XDG_DOWNLOAD_DIR=";
+    while (std::getline(iss, line)) {
+        std::string_view sv = TrimAscii(line);
+        if (sv.empty() || sv.front() == '#' || !sv.starts_with(kKey)) {
+            continue;
+        }
+        sv.remove_prefix(kKey.size());
+        sv = TrimAscii(sv);
+        if (sv.size() >= 2U &&
+            ((sv.front() == '"' && sv.back() == '"') || (sv.front() == '\'' && sv.back() == '\''))) {
+            sv = sv.substr(1U, sv.size() - 2U);
+        }
+        if (sv == "$HOME" || sv == "${HOME}") {
+            return home;
+        }
+        if (sv.starts_with("$HOME/")) {
+            return home / std::filesystem::path(sv.substr(6U));
+        }
+        if (sv.starts_with("${HOME}/")) {
+            return home / std::filesystem::path(sv.substr(8U));
+        }
+        std::filesystem::path p(sv);
+        if (p.is_absolute()) {
+            return p;
+        }
+    }
+    return std::nullopt;
+}
+#endif
+
+} // namespace
+
 std::filesystem::path SessionSettings::DefaultDataDir() {
 #ifdef _WIN32
     PWSTR raw = nullptr;
@@ -28,6 +103,14 @@ std::filesystem::path SessionSettings::DefaultDataDir() {
         return p / "Pigeon";
     }
     return std::filesystem::temp_directory_path() / "Pigeon";
+#elif defined(__linux__) && !defined(__ANDROID__)
+    if (auto xdg_data = ReadEnvAbsolutePath("XDG_DATA_HOME")) {
+        return *xdg_data / "pigeon";
+    }
+    if (auto home = ReadEnvAbsolutePath("HOME")) {
+        return *home / ".local" / "share" / "pigeon";
+    }
+    return std::filesystem::temp_directory_path() / "pigeon";
 #else
     return std::filesystem::temp_directory_path() / "pigeon";
 #endif
@@ -40,6 +123,17 @@ std::filesystem::path SessionSettings::DefaultDownloadDir() {
         std::filesystem::path p(raw);
         CoTaskMemFree(raw);
         return p / "Pigeon";
+    }
+    return DefaultDataDir() / "Downloads";
+#elif defined(__linux__) && !defined(__ANDROID__)
+    if (auto xdg_dl = ReadEnvAbsolutePath("XDG_DOWNLOAD_DIR")) {
+        return *xdg_dl / "Pigeon";
+    }
+    if (auto home = ReadEnvAbsolutePath("HOME")) {
+        if (auto configured = ResolveXdgDownloadDirFromFile(*home)) {
+            return *configured / "Pigeon";
+        }
+        return *home / "Downloads" / "Pigeon";
     }
     return DefaultDataDir() / "Downloads";
 #else
@@ -80,9 +174,17 @@ SessionSettings SessionSettings::Default() {
     s.platform = DevicePlatform::Android;
     s.stay_discoverable_in_tray = false;
     s.require_external_sinks = true;
-#else
+#elif defined(_WIN32)
     s.platform = DevicePlatform::Windows;
     s.stay_discoverable_in_tray = true;
+    s.require_external_sinks = false;
+#elif defined(__linux__)
+    s.platform = DevicePlatform::Linux;
+    s.stay_discoverable_in_tray = true;
+    s.require_external_sinks = false;
+#else
+    s.platform = DevicePlatform::Unknown;
+    s.stay_discoverable_in_tray = false;
     s.require_external_sinks = false;
 #endif
     return s;

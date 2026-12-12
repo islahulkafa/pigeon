@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pigeon
+Comment=Offline LAN file sharing
+Exec=pigeon %F
+Icon=network-transmit-receive
+Terminal=false
+Categories=Network;FileTransfer;
+MimeType=application/octet-stream;inode/directory;
+StartupWMClass=Pigeon

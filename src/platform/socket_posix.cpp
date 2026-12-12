@@ -295,6 +295,10 @@ Result<IoTransfer> NativeSocket::Send(std::span<const std::byte> data) {
     const ssize_t sent = ::send(ToFd(handle_), data.data(), data.size(), MSG_NOSIGNAL);
     if (sent < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            const int flags = ::fcntl(ToFd(handle_), F_GETFL, 0);
+            if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+                return MakeError(ErrorCode::Timeout, "send timed out");
+            }
             return IoTransfer{.bytes = 0, .would_block = true, .closed = false};
         }
         if (errno == ETIMEDOUT) {
@@ -316,6 +320,10 @@ Result<IoTransfer> NativeSocket::Recv(std::span<std::byte> buffer) {
     }
     if (rec < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            const int flags = ::fcntl(ToFd(handle_), F_GETFL, 0);
+            if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+                return MakeError(ErrorCode::Timeout, "recv timed out");
+            }
             return IoTransfer{.bytes = 0, .would_block = true, .closed = false};
         }
         if (errno == ETIMEDOUT) {

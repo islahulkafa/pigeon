@@ -15,8 +15,10 @@ namespace pigeon {
 void WebShareDialog::Open(std::vector<NetworkInterfaceInfo> interfaces, std::string device_name,
                           std::filesystem::path download_dir, std::filesystem::path data_dir,
                           std::function<void(std::string_view)> on_copy,
-                          std::function<std::vector<std::filesystem::path>()> on_pick_files,
-                          std::function<std::optional<std::filesystem::path>()> on_pick_folder,
+                          std::function<void(std::function<void(std::vector<std::filesystem::path>)>)>
+                              on_pick_files,
+                          std::function<void(std::function<void(std::optional<std::filesystem::path>)>)>
+                              on_pick_folder,
                           std::function<void()> on_status_wake,
                           std::shared_ptr<BandwidthLimiter> send_limiter,
                           std::shared_ptr<BandwidthLimiter> receive_limiter) {
@@ -369,18 +371,21 @@ void WebShareDialog::OnMouseButton(bool down, float x, float y) {
         RestartServer();
     } else if (mode_ == WebShareMode::Send && pick_files_rect_.contains(x, y)) {
         if (on_pick_files_) {
-            auto picked = on_pick_files_();
-            if (!picked.empty()) {
-                shared_paths_ = std::move(picked);
-                RestartServer();
-            }
+            on_pick_files_([this](std::vector<std::filesystem::path> picked) {
+                if (!picked.empty()) {
+                    shared_paths_ = std::move(picked);
+                    RestartServer();
+                }
+            });
         }
     } else if (mode_ == WebShareMode::Send && pick_folder_rect_.contains(x, y)) {
         if (on_pick_folder_) {
-            if (auto folder = on_pick_folder_(); folder.has_value()) {
-                shared_paths_ = {*folder};
-                RestartServer();
-            }
+            on_pick_folder_([this](std::optional<std::filesystem::path> folder) {
+                if (folder.has_value()) {
+                    shared_paths_ = {*folder};
+                    RestartServer();
+                }
+            });
         }
     } else if (iface_rect_.contains(x, y)) {
         iface_dropdown_.open = true;

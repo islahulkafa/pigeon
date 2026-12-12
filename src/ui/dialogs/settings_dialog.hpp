@@ -10,16 +10,24 @@
 #include "include/core/SkRect.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace pigeon {
 
+struct SettingsDialogPlatformConfig {
+    std::string startup_label{"Start minimized at login"};
+    bool show_context_menu_option{false};
+    std::string download_dir_placeholder{"Downloads/Pigeon"};
+};
+
 class SettingsDialog {
 public:
     void Open(const SessionSettings& current, bool start_with_windows, bool explorer_menu,
-              PartialCacheStats partial_stats,
+              PartialCacheStats partial_stats, SettingsDialogPlatformConfig platform_cfg,
               std::function<void(SessionSettings, bool, bool)> on_save,
-              std::function<std::optional<std::filesystem::path>()> on_browse_folder,
+              std::function<void(std::function<void(std::optional<std::filesystem::path>)>)>
+                  on_browse_folder,
               std::function<PartialCacheStats()> on_clear_partial_cache);
 
     void Render(SkCanvas* canvas, float w, float h, const SkFont& font_body,
@@ -63,8 +71,9 @@ private:
 
     bool start_with_windows_{false};
     bool explorer_menu_{false};
+    SettingsDialogPlatformConfig platform_cfg_{};
     std::function<void(SessionSettings, bool, bool)> on_save_;
-    std::function<std::optional<std::filesystem::path>()> on_browse_;
+    std::function<void(std::function<void(std::optional<std::filesystem::path>)>)> on_browse_;
     std::function<PartialCacheStats()> on_clear_partial_;
     float mouse_x_{0.0F};
     float mouse_y_{0.0F};

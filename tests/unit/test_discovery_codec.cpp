@@ -43,4 +43,24 @@ TEST(DiscoveryCodecTest, RejectsShortAndBadMagicPackets) {
     EXPECT_FALSE(pigeon::DecodeDiscoveryPacket(bytes).has_value());
 }
 
+TEST(DiscoveryCodecTest, LinuxPlatformRoundTripsAndOutOfRangeDecodesUnknown) {
+    pigeon::DiscoveryPacket pkt{};
+    pkt.type = pigeon::DiscoveryPacketType::Announce;
+    pkt.fingerprint.fill(0x11);
+    pkt.tcp_port = 40000;
+    pkt.platform = pigeon::DevicePlatform::Linux;
+    pkt.device_name = "Debian Workstation";
+
+    auto bytes = pigeon::EncodeDiscoveryPacket(pkt);
+    const auto decoded = pigeon::DecodeDiscoveryPacket(bytes);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().ToString();
+    EXPECT_EQ(decoded->platform, pigeon::DevicePlatform::Linux);
+    EXPECT_EQ(pigeon::PlatformName(decoded->platform), "Linux");
+
+    bytes[40] = 5U;
+    const auto future_decoded = pigeon::DecodeDiscoveryPacket(bytes);
+    ASSERT_TRUE(future_decoded.has_value());
+    EXPECT_EQ(future_decoded->platform, pigeon::DevicePlatform::Unknown);
+}
+
 } // namespace

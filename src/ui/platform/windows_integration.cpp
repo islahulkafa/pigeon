@@ -1,6 +1,7 @@
 #include "ui/platform/windows_integration.hpp"
 
 #include "ui/layout/ipc_codec.hpp"
+#include "ui/platform/platform_integration.hpp"
 
 namespace pigeon {
 namespace {
@@ -53,14 +54,14 @@ constexpr wchar_t kDirShellSubkey[] = L"Software\\Classes\\Directory\\shell\\Sen
 
 } // namespace
 
-SingleInstanceGuard::~SingleInstanceGuard() noexcept {
+Win32SingleInstanceGuard::~Win32SingleInstanceGuard() noexcept {
     if (mutex_ != nullptr) {
         CloseHandle(mutex_);
         mutex_ = nullptr;
     }
 }
 
-bool SingleInstanceGuard::AcquireOrForward(std::span<const std::string> args) noexcept {
+bool Win32SingleInstanceGuard::AcquireOrForward(std::span<const std::string> args) noexcept {
     mutex_ = CreateMutexW(nullptr, FALSE, kSingleInstanceMutexName);
     if (mutex_ == nullptr) {
         return true;
@@ -96,6 +97,17 @@ bool SingleInstanceGuard::AcquireOrForward(std::span<const std::string> args) no
     CloseHandle(mutex_);
     mutex_ = nullptr;
     return false;
+}
+
+struct SingleInstanceGuard::Impl {
+    Win32SingleInstanceGuard guard;
+};
+
+SingleInstanceGuard::SingleInstanceGuard() : impl_(std::make_unique<Impl>()) {}
+SingleInstanceGuard::~SingleInstanceGuard() noexcept = default;
+
+bool SingleInstanceGuard::AcquireOrForward(std::span<const std::string> args) noexcept {
+    return impl_->guard.AcquireOrForward(args);
 }
 
 bool SystemPrefersDarkTheme() noexcept {

@@ -150,10 +150,8 @@ ProcessBlocksShaNi(std::array<std::uint32_t, 8>& state, const std::uint8_t* data
 
     tmp = _mm_shuffle_epi32(abef, 0x1B);
     s1 = _mm_shuffle_epi32(cdgh, 0xB1);
-    s0 = _mm_alignr_epi8(tmp, s1, 8);
-    s1 = _mm_blend_epi16(s1, tmp, 0xF0);
-    s0 = _mm_shuffle_epi32(s0, 0xB1);
-    s1 = _mm_shuffle_epi32(s1, 0x1B);
+    s0 = _mm_blend_epi16(tmp, s1, 0xF0);
+    s1 = _mm_alignr_epi8(s1, tmp, 8);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), s0);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4U), s1);
 }

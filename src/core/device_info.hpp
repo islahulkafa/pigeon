@@ -16,7 +16,8 @@ enum class DevicePlatform : std::uint8_t {
     Unknown = 0,
     Windows = 1,
     Android = 2,
-    Cli = 3
+    Cli = 3,
+    Linux = 4
 };
 
 [[nodiscard]] inline std::string_view PlatformName(DevicePlatform platform) noexcept {
@@ -27,6 +28,8 @@ enum class DevicePlatform : std::uint8_t {
         return "Android";
     case DevicePlatform::Cli:
         return "CLI";
+    case DevicePlatform::Linux:
+        return "Linux";
     case DevicePlatform::Unknown:
     default:
         return "Unknown";

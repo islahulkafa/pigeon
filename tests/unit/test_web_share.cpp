@@ -7,9 +7,19 @@
 #include "web/zip_stream.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -124,5 +134,115 @@ TEST(WebShareUnitTest, BuildPublicUrlNormalizesTrailingSlash) {
               "https://my-slug.trycloudflare.com/" + st.token + "/");
     srv.Stop();
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const char* name, std::optional<std::string> value) : name_(name) {
+        if (const char* cur = std::getenv(name_)) {
+            had_prev_ = true;
+            prev_ = cur;
+        }
+        if (value.has_value()) {
+            ::setenv(name_, value->c_str(), 1);
+        } else {
+            ::unsetenv(name_);
+        }
+    }
+    ~ScopedEnvVar() {
+        if (had_prev_) {
+            ::setenv(name_, prev_.c_str(), 1);
+        } else {
+            ::unsetenv(name_);
+        }
+    }
+
+private:
+    const char* name_;
+    bool had_prev_{false};
+    std::string prev_;
+};
+
+TEST(WebShareUnitTest, FindBinarySearchesPathAndManagedDir) {
+    const auto root = std::filesystem::temp_directory_path() / "pigeon_test_cf_find";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto bin_dir = root / "bin";
+    const auto data_dir = root / "data";
+    std::filesystem::create_directories(bin_dir);
+    std::filesystem::create_directories(data_dir);
+
+    ScopedEnvVar env_path("PATH", bin_dir.string());
+    EXPECT_FALSE(pigeon::CloudflareTunnel::FindBinary(data_dir).has_value());
+
+    const auto path_bin = bin_dir / "cloudflared";
+    {
+        std::ofstream ofs(path_bin);
+        ofs << "#!/bin/sh\nexit 0\n";
+    }
+    ASSERT_EQ(::chmod(path_bin.c_str(), 0644), 0);
+    EXPECT_FALSE(pigeon::CloudflareTunnel::FindBinary(data_dir).has_value());
+
+    ASSERT_EQ(::chmod(path_bin.c_str(), 0755), 0);
+    EXPECT_EQ(pigeon::CloudflareTunnel::FindBinary(data_dir), path_bin);
+
+    std::filesystem::remove(path_bin, ec);
+    const auto managed = pigeon::CloudflareTunnel::ManagedBinaryPath(data_dir);
+    std::filesystem::create_directories(managed.parent_path());
+    {
+        std::ofstream ofs(managed);
+        ofs << "#!/bin/sh\nexit 0\n";
+    }
+    ASSERT_EQ(::chmod(managed.c_str(), 0755), 0);
+    EXPECT_EQ(pigeon::CloudflareTunnel::FindBinary(data_dir), managed);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(WebShareUnitTest, CloudflareTunnelStartsReadsUrlAndStopsCleanly) {
+    const auto root = std::filesystem::temp_directory_path() / "pigeon_test_cf_run";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto bin_dir = root / "bin";
+    const auto data_dir = root / "data";
+    std::filesystem::create_directories(bin_dir);
+    std::filesystem::create_directories(data_dir);
+
+    const auto fake_bin = bin_dir / "cloudflared";
+    {
+        std::ofstream ofs(fake_bin);
+        ofs << "#!/bin/sh\n"
+            << "echo \"2026-12-12 INF |  https://pigeon-test-42.trycloudflare.com  |\" >&2\n"
+            << "sleep 30\n";
+    }
+    ASSERT_EQ(::chmod(fake_bin.c_str(), 0755), 0);
+
+    ScopedEnvVar env_path("PATH", bin_dir.string());
+    pigeon::CloudflareTunnel tunnel;
+    tunnel.Start(18080, data_dir, {});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    pigeon::TunnelStatus st{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        st = tunnel.Status();
+        if (st.state == pigeon::TunnelState::Ready || st.state == pigeon::TunnelState::Error) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(st.state, pigeon::TunnelState::Ready) << st.error_message;
+    EXPECT_EQ(st.public_origin, "https://pigeon-test-42.trycloudflare.com");
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    tunnel.Stop();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - stop_t0)
+                             .count();
+    EXPECT_LT(stop_ms, 1500);
+    EXPECT_EQ(tunnel.Status().state, pigeon::TunnelState::Stopped);
+
+    std::filesystem::remove_all(root, ec);
+}
+#endif
 
 } // namespace

@@ -140,30 +140,35 @@ if(NOT ANDROID)
             pigeon_sanitizers
     )
 
+    set(PIGEON_UI_COMMON_SOURCES
+        ui/widgets/icons.cpp
+        ui/widgets/widgets.cpp
+        ui/dialogs/incoming_request_dialog.cpp
+        ui/dialogs/pair_device_dialog.cpp
+        ui/dialogs/add_device_dialog.cpp
+        ui/dialogs/qr_code_dialog.cpp
+        ui/dialogs/web_share_dialog.cpp
+        ui/dialogs/send_files_dialog.cpp
+        ui/dialogs/send_text_dialog.cpp
+        ui/dialogs/settings_dialog.cpp
+        ui/dialogs/about_dialog.cpp
+        ui/app.cpp
+        ui/app_render.cpp
+        ui/app_input.cpp
+        ui/app_dialogs.cpp
+        ui/main.cpp
+    )
+
     if(WIN32 AND PIGEON_HAS_SKIA)
         add_executable(pigeon WIN32
+            ${PIGEON_UI_COMMON_SOURCES}
             ui/platform/win32_window.cpp
             ui/platform/win32_tray.cpp
             ui/platform/win32_shell.cpp
             ui/platform/d3d12_skia_backend.cpp
             ui/platform/windows_integration.cpp
             ui/platform/windows_toast.cpp
-            ui/widgets/icons.cpp
-            ui/widgets/widgets.cpp
-            ui/dialogs/incoming_request_dialog.cpp
-            ui/dialogs/pair_device_dialog.cpp
-            ui/dialogs/add_device_dialog.cpp
-            ui/dialogs/qr_code_dialog.cpp
-            ui/dialogs/web_share_dialog.cpp
-            ui/dialogs/send_files_dialog.cpp
-            ui/dialogs/send_text_dialog.cpp
-            ui/dialogs/settings_dialog.cpp
-            ui/dialogs/about_dialog.cpp
-            ui/app.cpp
-            ui/app_render.cpp
-            ui/app_input.cpp
-            ui/app_dialogs.cpp
-            ui/main.cpp
+            ui/platform/win32_ui_adapter.cpp
             ui/pigeon.rc
         )
         target_compile_features(pigeon PRIVATE cxx_std_23)
@@ -180,6 +185,26 @@ if(NOT ANDROID)
                 runtimeobject
                 shell32
                 uuid
+                pigeon_warnings
+                pigeon_sanitizers
+        )
+    elseif(UNIX AND NOT ANDROID AND PIGEON_HAS_SKIA AND PIGEON_HAS_SDL3 AND PIGEON_HAS_DBUS)
+        add_executable(pigeon
+            ${PIGEON_UI_COMMON_SOURCES}
+            ui/platform/sdl_window.cpp
+            ui/platform/gl_skia_backend.cpp
+            ui/platform/linux_integration.cpp
+            ui/platform/linux_dbus.cpp
+        )
+        target_compile_features(pigeon PRIVATE cxx_std_23)
+        target_include_directories(pigeon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(pigeon
+            PRIVATE
+                pigeon_core
+                pigeon_ui_layout
+                pigeon_skia
+                SDL3::SDL3
+                PkgConfig::DBUS
                 pigeon_warnings
                 pigeon_sanitizers
         )

@@ -17,13 +17,13 @@ namespace pigeon {
 inline constexpr ULONG_PTR kPigeonIpcCopyDataMagic = 0x5049474EULL;
 inline constexpr wchar_t kPigeonWindowClassName[] = L"PigeonMainWindowClass";
 
-class SingleInstanceGuard {
+class Win32SingleInstanceGuard {
 public:
-    SingleInstanceGuard() = default;
-    ~SingleInstanceGuard() noexcept;
+    Win32SingleInstanceGuard() = default;
+    ~Win32SingleInstanceGuard() noexcept;
 
-    SingleInstanceGuard(const SingleInstanceGuard&) = delete;
-    SingleInstanceGuard& operator=(const SingleInstanceGuard&) = delete;
+    Win32SingleInstanceGuard(const Win32SingleInstanceGuard&) = delete;
+    Win32SingleInstanceGuard& operator=(const Win32SingleInstanceGuard&) = delete;
 
     [[nodiscard]] bool AcquireOrForward(std::span<const std::string> args) noexcept;
 

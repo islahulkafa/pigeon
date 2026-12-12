@@ -12,6 +12,7 @@
 
 #include "ui/layout/toast_codec.hpp"
 #include "ui/layout/widget_state.hpp"
+#include "ui/platform/ui_window.hpp"
 #include "ui/platform/windows_toast.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,45 +28,7 @@ struct IDropTarget;
 
 namespace pigeon {
 
-enum class MouseButton { Left, Right, Middle };
-enum class CursorShape { Arrow, IBeam, SizeNS };
-
-struct WindowPlacementState {
-    int x{0};
-    int y{0};
-    int width{1160};
-    int height{720};
-    bool maximized{false};
-};
-
-inline constexpr std::uint32_t kTrayCmdShow = 1001;
-inline constexpr std::uint32_t kTrayCmdToggleDiscoverable = 1002;
-inline constexpr std::uint32_t kTrayCmdExit = 1003;
-
-struct Win32Callbacks {
-    std::function<void(int width, int height, bool minimized)> on_resize;
-    std::function<void(float dpi_scale)> on_dpi_changed;
-    std::function<void()> on_paint;
-    std::function<void()> on_wake;
-    std::function<void()> on_cursor_tick;
-    std::function<void()> on_system_settings_changed;
-    std::function<void(float x, float y)> on_mouse_move;
-    std::function<void(MouseButton btn, bool down, float x, float y, bool ctrl, bool shift)>
-        on_mouse_button;
-    std::function<void(float delta_y, float x, float y, bool ctrl)> on_mouse_wheel;
-    std::function<void(std::uint32_t vk, bool down, bool ctrl, bool shift, bool alt)> on_key;
-    std::function<void(std::uint32_t codepoint)> on_char;
-    std::function<void(std::vector<std::filesystem::path>, float phys_x, float phys_y)>
-        on_drop_files;
-    std::function<void(bool active, std::string hint, float phys_x, float phys_y)> on_drag_state;
-    std::function<void(std::vector<std::string>)> on_ipc_args;
-    std::function<void(std::string arguments)> on_toast_action;
-    std::function<void()> on_clipboard_update;
-    std::function<void()> on_tray_activate;
-    std::function<void(std::uint32_t command_id)> on_tray_command;
-    std::function<bool()> on_close_requested;
-    std::function<void()> on_destroyed;
-};
+using Win32Callbacks = UiWindowCallbacks;
 
 struct Win32WindowOptions {
     bool is_main_window{true};

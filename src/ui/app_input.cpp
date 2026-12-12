@@ -495,10 +495,8 @@ void PigeonApp::OnKey(std::uint32_t vk, bool down, bool ctrl, bool shift, bool) 
         } else {
             search_input_.HandleKey(
                 vk, ctrl, shift,
-                [this]() { return Win32Window::GetClipboardText(window_.Hwnd()); },
-                [this](std::string_view text) {
-                    Win32Window::SetClipboardText(window_.Hwnd(), text);
-                });
+                [this]() { return window_.GetClipboardText(); },
+                [this](std::string_view text) { window_.SetClipboardText(text); });
         }
         window_.RequestRedraw();
         return;
@@ -747,13 +745,15 @@ void PigeonApp::TriggerSendFiles(std::optional<std::size_t> peer_idx) {
     if (targets.empty()) {
         return;
     }
-    auto paths = Win32Window::OpenFilesDialog(window_.Hwnd());
-    if (paths.empty()) {
-        return;
-    }
-    (void)session_.SendFilesToPeers(targets, paths);
-    active_section_ = SidebarSection::Transfers;
-    selected_row_ = 0U;
+    window_.PickFilesAsync([this, targets](std::vector<std::filesystem::path> paths) {
+        if (paths.empty()) {
+            return;
+        }
+        (void)session_.SendFilesToPeers(targets, paths);
+        active_section_ = SidebarSection::Transfers;
+        selected_row_ = 0U;
+        window_.RequestRedraw();
+    });
 }
 
 void PigeonApp::TriggerSendFolder(std::optional<std::size_t> peer_idx) {
@@ -761,13 +761,17 @@ void PigeonApp::TriggerSendFolder(std::optional<std::size_t> peer_idx) {
     if (targets.empty()) {
         return;
     }
-    auto folder = Win32Window::BrowseFolderDialog(window_.Hwnd(), L"Select Folder to Send");
-    if (!folder.has_value()) {
-        return;
-    }
-    (void)session_.SendFilesToPeers(targets, {*folder});
-    active_section_ = SidebarSection::Transfers;
-    selected_row_ = 0U;
+    window_.PickFolderAsync(
+        "Select Folder to Send",
+        [this, targets](std::optional<std::filesystem::path> folder) {
+            if (!folder.has_value()) {
+                return;
+            }
+            (void)session_.SendFilesToPeers(targets, {*folder});
+            active_section_ = SidebarSection::Transfers;
+            selected_row_ = 0U;
+            window_.RequestRedraw();
+        });
 }
 
 void PigeonApp::TriggerPairSelected() {

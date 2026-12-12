@@ -25,8 +25,10 @@ public:
     void Open(std::vector<NetworkInterfaceInfo> interfaces, std::string device_name,
               std::filesystem::path download_dir, std::filesystem::path data_dir,
               std::function<void(std::string_view)> on_copy,
-              std::function<std::vector<std::filesystem::path>()> on_pick_files,
-              std::function<std::optional<std::filesystem::path>()> on_pick_folder,
+              std::function<void(std::function<void(std::vector<std::filesystem::path>)>)>
+                  on_pick_files,
+              std::function<void(std::function<void(std::optional<std::filesystem::path>)>)>
+                  on_pick_folder,
               std::function<void()> on_status_wake,
               std::shared_ptr<BandwidthLimiter> send_limiter = nullptr,
               std::shared_ptr<BandwidthLimiter> receive_limiter = nullptr);
@@ -80,8 +82,8 @@ private:
     SkRect close_rect_{};
 
     std::function<void(std::string_view)> on_copy_;
-    std::function<std::vector<std::filesystem::path>()> on_pick_files_;
-    std::function<std::optional<std::filesystem::path>()> on_pick_folder_;
+    std::function<void(std::function<void(std::vector<std::filesystem::path>)>)> on_pick_files_;
+    std::function<void(std::function<void(std::optional<std::filesystem::path>)>)> on_pick_folder_;
     std::function<void()> on_status_wake_;
     std::shared_ptr<BandwidthLimiter> send_limiter_;
     std::shared_ptr<BandwidthLimiter> receive_limiter_;

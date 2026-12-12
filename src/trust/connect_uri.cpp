@@ -1,6 +1,7 @@
 #include "trust/connect_uri.hpp"
 
 #include <charconv>
+#include <cstring>
 #include <format>
 
 namespace pigeon {

@@ -7,10 +7,16 @@
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkFontStyle.h"
 #include "include/core/SkTypeface.h"
+#ifdef _WIN32
 #include "include/ports/SkTypeface_win.h"
+#else
+#include "include/ports/SkFontMgr_fontconfig.h"
+#include "include/ports/SkFontScanner_FreeType.h"
+#endif
 
 #include <algorithm>
 #include <format>
+#include <iostream>
 
 namespace pigeon {
 
@@ -30,7 +36,7 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
 
     search_input_.placeholder = "Filter...";
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool minimized) {
         if (!minimized && w > 0 && h > 0) {
             backend_.Resize(w, h);
@@ -106,10 +112,10 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
         if (!settings_.clipboard_sync_enabled || !snapshot_ || !snapshot_->running) {
             return;
         }
-        if (Win32Window::IsClipboardSensitive(window_.Hwnd())) {
+        if (window_.IsClipboardSensitive()) {
             return;
         }
-        std::string text = Win32Window::GetClipboardText(window_.Hwnd());
+        std::string text = window_.GetClipboardText();
         if (text.empty() || text.size() > kMaxTextMessageBytes) {
             return;
         }
@@ -149,11 +155,12 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
         }
     }
 
-    Win32WindowOptions main_opts{};
+    UiWindowOptions main_opts{};
     main_opts.initially_visible = !(parsed_init.start_minimized || !valid_init_paths.empty());
 
-    if (!window_.Create(L"Pigeon", ui_state_.window_w, ui_state_.window_h, std::move(cb),
+    if (!window_.Create("Pigeon", ui_state_.window_w, ui_state_.window_h, std::move(cb),
                         main_opts)) {
+        std::cerr << "Pigeon: failed to create main window\n";
         return false;
     }
     if (ui_state_.has_window_rect) {
@@ -165,7 +172,9 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
             .maximized = ui_state_.window_maximized,
         });
     }
-    if (!backend_.Initialize(window_.Hwnd(), window_.ClientWidth(), window_.ClientHeight())) {
+    if (!backend_.Initialize(window_.NativeHandle(), window_.ClientWidth(),
+                             window_.ClientHeight())) {
+        std::cerr << "Pigeon: failed to initialize graphics backend\n";
         return false;
     }
 
@@ -176,6 +185,7 @@ bool PigeonApp::Initialize(const std::vector<std::string>& initial_args) {
 
     session_.SetWakeCallback([this]() { window_.PostWake(); });
     if (auto res = session_.Start(settings_); !res) {
+        std::cerr << "Pigeon: session start failed: " << res.error().ToString() << "\n";
         return false;
     }
     snapshot_ = session_.Snapshot();
@@ -207,6 +217,7 @@ void PigeonApp::Shutdown() noexcept {
 }
 
 void PigeonApp::InitFonts() {
+#ifdef _WIN32
     auto fm = SkFontMgr_New_DirectWrite();
     sk_sp<SkTypeface> regular;
     sk_sp<SkTypeface> semibold;
@@ -214,6 +225,26 @@ void PigeonApp::InitFonts() {
         regular = fm->matchFamilyStyle("Segoe UI", SkFontStyle::Normal());
         semibold = fm->matchFamilyStyle("Segoe UI", SkFontStyle(600, 5, SkFontStyle::kUpright_Slant));
     }
+#else
+    auto fm = SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType());
+    sk_sp<SkTypeface> regular;
+    sk_sp<SkTypeface> semibold;
+    if (fm != nullptr) {
+        for (const char* family : {"Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans"}) {
+            regular = fm->matchFamilyStyle(family, SkFontStyle::Normal());
+            if (regular != nullptr) {
+                semibold = fm->matchFamilyStyle(
+                    family, SkFontStyle(600, 5, SkFontStyle::kUpright_Slant));
+                break;
+            }
+        }
+        if (regular == nullptr) {
+            regular = fm->matchFamilyStyle(nullptr, SkFontStyle::Normal());
+            semibold = fm->matchFamilyStyle(
+                nullptr, SkFontStyle(600, 5, SkFontStyle::kUpright_Slant));
+        }
+    }
+#endif
     font_body_ = SkFont(regular, 13.0F);
     font_body_.setSubpixel(true);
     font_small_ = SkFont(regular, 11.5F);
@@ -334,7 +365,7 @@ void PigeonApp::OnWakeFromSession() {
     if (snapshot_ && snapshot_->auto_copy_seq > last_auto_copy_seq_) {
         last_auto_copy_seq_ = snapshot_->auto_copy_seq;
         if (!snapshot_->auto_copy_text.empty()) {
-            Win32Window::SetClipboardText(window_.Hwnd(), snapshot_->auto_copy_text);
+            window_.SetClipboardText(snapshot_->auto_copy_text);
             if (!window_.IsForeground() && settings_.stay_discoverable_in_tray) {
                 ToastSpec spec{
                     .tag = "autocopy",
@@ -360,7 +391,7 @@ void PigeonApp::OnWakeFromSession() {
             last_applied_clip_hash_ = ComputeSha256(std::span<const std::uint8_t>(
                 reinterpret_cast<const std::uint8_t*>(snapshot_->clipboard_sync_text.data()),
                 snapshot_->clipboard_sync_text.size()));
-            Win32Window::SetClipboardText(window_.Hwnd(), snapshot_->clipboard_sync_text);
+            window_.SetClipboardText(snapshot_->clipboard_sync_text);
         }
     }
 
@@ -473,9 +504,9 @@ void PigeonApp::HandleToastAction(std::string_view raw_args) {
         if (snapshot_) {
             for (const auto& req : snapshot_->pending_requests) {
                 if (req.request_id == id && req.is_text_request) {
-                    Win32Window::SetClipboardText(window_.Hwnd(), req.text_content);
+                    window_.SetClipboardText(req.text_content);
                     if (verb == "open_text_url" && IsHttpUrl(req.text_content)) {
-                        Win32Window::OpenUrlDefault(window_.Hwnd(), req.text_content);
+                        window_.OpenUrlDefault(req.text_content);
                     }
                     break;
                 }
@@ -521,9 +552,9 @@ void PigeonApp::HandleToastAction(std::string_view raw_args) {
         }
         if (target_path.has_value()) {
             if (verb == "open_file") {
-                Win32Window::OpenFileDefault(window_.Hwnd(), *target_path);
+                window_.OpenFileDefault(*target_path);
             } else {
-                Win32Window::RevealInExplorer(window_.Hwnd(), *target_path);
+                window_.RevealInFileManager(*target_path);
             }
         }
         return;
@@ -533,9 +564,9 @@ void PigeonApp::HandleToastAction(std::string_view raw_args) {
             for (const auto& t : snapshot_->transfers) {
                 if (t.id == id && t.is_text) {
                     if (verb == "open_url" && IsHttpUrl(t.text_content)) {
-                        Win32Window::OpenUrlDefault(window_.Hwnd(), t.text_content);
+                        window_.OpenUrlDefault(t.text_content);
                     } else {
-                        Win32Window::SetClipboardText(window_.Hwnd(), t.text_content);
+                        window_.SetClipboardText(t.text_content);
                     }
                     return;
                 }
@@ -545,7 +576,7 @@ void PigeonApp::HandleToastAction(std::string_view raw_args) {
     }
     if (verb == "open_autocopy_url") {
         if (snapshot_ && IsHttpUrl(snapshot_->auto_copy_text)) {
-            Win32Window::OpenUrlDefault(window_.Hwnd(), snapshot_->auto_copy_text);
+            window_.OpenUrlDefault(snapshot_->auto_copy_text);
         }
         return;
     }

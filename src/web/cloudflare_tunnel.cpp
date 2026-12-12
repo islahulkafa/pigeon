@@ -16,6 +16,17 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 namespace pigeon {
@@ -63,7 +74,48 @@ struct Win32Handle {
         return tmp;
     }
 };
+#else
+struct PosixFd {
+    int fd{-1};
+    PosixFd() = default;
+    explicit PosixFd(int handle) noexcept : fd(handle) {}
+    ~PosixFd() noexcept { Reset(); }
+    PosixFd(const PosixFd&) = delete;
+    PosixFd& operator=(const PosixFd&) = delete;
+    void Reset(int next = -1) noexcept {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        fd = next;
+    }
+};
+
+[[nodiscard]] bool IsExecutableFile(const std::filesystem::path& path) noexcept {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec) && ::access(path.c_str(), X_OK) == 0;
+}
 #endif
+
+[[nodiscard]] std::optional<std::string>
+ConsumeTunnelOutputChunk(std::string& line_buf, std::string_view chunk, bool& ready) {
+    if (ready) {
+        return std::nullopt;
+    }
+    line_buf.append(chunk);
+    std::size_t nl = 0;
+    while ((nl = line_buf.find('\n')) != std::string::npos) {
+        const std::string_view line(line_buf.data(), nl);
+        if (auto url = ExtractTryCloudflareUrl(line); url.has_value()) {
+            ready = true;
+            return url;
+        }
+        line_buf.erase(0U, nl + 1U);
+    }
+    if (line_buf.size() > 8192U) {
+        line_buf.erase(0U, line_buf.size() - 2048U);
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -143,7 +195,28 @@ CloudflareTunnel::FindBinary(const std::filesystem::path& data_dir) {
     }
     return std::nullopt;
 #else
-    (void)data_dir;
+    if (const char* path_env = std::getenv("PATH"); path_env != nullptr) {
+        std::string_view rest(path_env);
+        while (!rest.empty()) {
+            const std::size_t sep = rest.find(':');
+            const std::string_view dir =
+                (sep == std::string_view::npos) ? rest : rest.substr(0U, sep);
+            if (!dir.empty()) {
+                const auto cand = std::filesystem::path(dir) / "cloudflared";
+                if (IsExecutableFile(cand)) {
+                    return cand;
+                }
+            }
+            if (sep == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(sep + 1U);
+        }
+    }
+    const auto managed = ManagedBinaryPath(data_dir);
+    if (IsExecutableFile(managed)) {
+        return managed;
+    }
     return std::nullopt;
 #endif
 }
@@ -192,6 +265,13 @@ void CloudflareTunnel::Stop() noexcept {
             job_handle_ = nullptr;
         }
     }
+#else
+    {
+        std::scoped_lock lock(handle_mu_);
+        if (child_pid_ > 0) {
+            (void)::kill(static_cast<pid_t>(child_pid_), SIGTERM);
+        }
+    }
 #endif
     if (worker_.joinable()) {
         worker_.request_stop();
@@ -209,7 +289,6 @@ void CloudflareTunnel::Start(std::uint16_t local_port, const std::filesystem::pa
     }
     stop_requested_.store(false, std::memory_order_release);
 
-#ifdef _WIN32
     auto bin = FindBinary(data_dir);
     if (!bin.has_value()) {
         SetStatus(TunnelState::MissingBinary);
@@ -220,11 +299,6 @@ void CloudflareTunnel::Start(std::uint16_t local_port, const std::filesystem::pa
     worker_ = std::jthread([this, local_port, bin_path = *bin](std::stop_token) {
         RunTunnelProcess(local_port, bin_path);
     });
-#else
-    (void)local_port;
-    (void)data_dir;
-    SetStatus(TunnelState::Error, {}, "Online tunnel is only supported on Windows");
-#endif
 }
 
 void CloudflareTunnel::RunTunnelProcess(std::uint16_t local_port,
@@ -331,21 +405,10 @@ void CloudflareTunnel::RunTunnelProcess(std::uint16_t local_port,
             got == 0U) {
             break;
         }
-        if (!ready) {
-            line_buf.append(chunk.data(), got);
-            std::size_t nl = 0;
-            while ((nl = line_buf.find('\n')) != std::string::npos) {
-                const std::string_view line(line_buf.data(), nl);
-                if (auto url = ExtractTryCloudflareUrl(line); url.has_value()) {
-                    ready = true;
-                    SetStatus(TunnelState::Ready, std::move(*url));
-                    break;
-                }
-                line_buf.erase(0U, nl + 1U);
-            }
-            if (!ready && line_buf.size() > 8192U) {
-                line_buf.erase(0U, line_buf.size() - 2048U);
-            }
+        if (auto url = ConsumeTunnelOutputChunk(
+                line_buf, std::string_view(chunk.data(), got), ready);
+            url.has_value()) {
+            SetStatus(TunnelState::Ready, std::move(*url));
         }
     }
 
@@ -356,8 +419,169 @@ void CloudflareTunnel::RunTunnelProcess(std::uint16_t local_port,
         }
     }
 #else
-    (void)local_port;
-    (void)bin_path;
+    SetStatus(TunnelState::Starting);
+
+    int pipe_fds[2]{-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        SetStatus(TunnelState::Error, {}, "Failed to create pipe for cloudflared");
+        return;
+    }
+    PosixFd read_pipe(pipe_fds[0]);
+    PosixFd write_pipe(pipe_fds[1]);
+    (void)::fcntl(read_pipe.fd, F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(write_pipe.fd, F_SETFD, FD_CLOEXEC);
+    if (const int fl = ::fcntl(read_pipe.fd, F_GETFL, 0); fl >= 0) {
+        (void)::fcntl(read_pipe.fd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    std::string bin_str = bin_path.string();
+    std::string arg1 = "tunnel";
+    std::string arg2 = "--no-autoupdate";
+    std::string arg3 = "--url";
+    std::string arg4 = std::format("http://127.0.0.1:{}", local_port);
+    std::array<char*, 6> argv{bin_str.data(), arg1.data(), arg2.data(),
+                              arg3.data(),    arg4.data(), nullptr};
+#ifdef __linux__
+    const pid_t parent_pid = ::getpid();
+#endif
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        SetStatus(TunnelState::Error, {}, "Failed to launch cloudflared");
+        return;
+    }
+    if (pid == 0) {
+#ifdef __linux__
+        (void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != parent_pid) {
+            ::_exit(127);
+        }
+#endif
+        const int dev_null = ::open("/dev/null", O_RDONLY);
+        if (dev_null >= 0) {
+            (void)::dup2(dev_null, STDIN_FILENO);
+            if (dev_null > STDERR_FILENO) {
+                ::close(dev_null);
+            }
+        }
+        (void)::dup2(write_pipe.fd, STDOUT_FILENO);
+        (void)::dup2(write_pipe.fd, STDERR_FILENO);
+        if (read_pipe.fd > STDERR_FILENO) {
+            ::close(read_pipe.fd);
+        }
+        if (write_pipe.fd > STDERR_FILENO) {
+            ::close(write_pipe.fd);
+        }
+        ::execv(bin_str.c_str(), argv.data());
+        ::_exit(127);
+    }
+
+    write_pipe.Reset();
+    {
+        std::scoped_lock lock(handle_mu_);
+        child_pid_ = static_cast<std::int64_t>(pid);
+        if (stop_requested_.load(std::memory_order_acquire)) {
+            (void)::kill(pid, SIGTERM);
+        }
+    }
+
+    const auto reap_child = [this, pid]() noexcept {
+        {
+            std::scoped_lock lock(handle_mu_);
+            if (child_pid_ == static_cast<std::int64_t>(pid)) {
+                child_pid_ = -1;
+            }
+        }
+        int status = 0;
+        if (::waitpid(pid, &status, WNOHANG) == 0) {
+            (void)::kill(pid, SIGTERM);
+            for (int i = 0; i < 30; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (::waitpid(pid, &status, WNOHANG) != 0) {
+                    return;
+                }
+            }
+            (void)::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+        }
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    std::string line_buf;
+    std::array<char, 1024> chunk{};
+    bool ready = false;
+    bool child_exited = false;
+
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        if (!ready && std::chrono::steady_clock::now() > deadline) {
+            SetStatus(TunnelState::Error, {}, "Timed out waiting for Cloudflare tunnel URL");
+            break;
+        }
+        pollfd pfd{};
+        pfd.fd = read_pipe.fd;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        const int pr = ::poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            int st = 0;
+            if (::waitpid(pid, &st, WNOHANG) != 0) {
+                child_exited = true;
+                break;
+            }
+            continue;
+        }
+
+        bool eof = false;
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            const ssize_t got = ::read(read_pipe.fd, chunk.data(), chunk.size());
+            if (got > 0) {
+                if (auto url = ConsumeTunnelOutputChunk(
+                        line_buf, std::string_view(chunk.data(), static_cast<std::size_t>(got)),
+                        ready);
+                    url.has_value()) {
+                    SetStatus(TunnelState::Ready, std::move(*url));
+                }
+                continue;
+            }
+            if (got == 0) {
+                eof = true;
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            eof = true;
+            break;
+        }
+        if (eof) {
+            break;
+        }
+    }
+
+    if (!child_exited) {
+        reap_child();
+    } else {
+        std::scoped_lock lock(handle_mu_);
+        if (child_pid_ == static_cast<std::int64_t>(pid)) {
+            child_pid_ = -1;
+        }
+    }
+
+    if (!ready && !stop_requested_.load(std::memory_order_acquire)) {
+        const auto cur = Status();
+        if (cur.state != TunnelState::Error) {
+            SetStatus(TunnelState::Error, {}, "cloudflared exited before opening tunnel");
+        }
+    }
 #endif
 }
 
@@ -503,7 +727,8 @@ void CloudflareTunnel::DownloadBinaryAndStart(std::uint16_t local_port,
 #else
     (void)local_port;
     (void)data_dir;
-    SetStatus(TunnelState::Error, {}, "Online tunnel is only supported on Windows");
+    SetStatus(TunnelState::Error, {},
+              "Automatic cloudflared download is only supported on Windows; install cloudflared on PATH");
 #endif
 }
 

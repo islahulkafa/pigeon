@@ -6,25 +6,25 @@
 
 namespace pigeon {
 
-bool PigeonApp::EnsureSecondaryHost(SecondaryHost& host, const std::wstring& title, int width,
-                                    int height, Win32Callbacks callbacks, bool resizable,
+bool PigeonApp::EnsureSecondaryHost(SecondaryHost& host, std::string_view title, int width,
+                                    int height, UiWindowCallbacks callbacks, bool resizable,
                                     bool owned_by_main) {
-    if (host.active && host.window.Hwnd() != nullptr) {
+    if (host.active && host.window.IsCreated()) {
         host.window.ShowAndRestore();
         host.window.RequestRedraw();
         return true;
     }
 
-    Win32WindowOptions opts{};
+    UiWindowOptions opts{};
     opts.is_main_window = false;
     opts.resizable = resizable;
-    opts.owner = (owned_by_main && !window_.IsMinimized()) ? window_.Hwnd() : nullptr;
+    opts.owner = (owned_by_main && !window_.IsMinimized()) ? &window_ : nullptr;
 
     if (!host.window.Create(title, width, height, std::move(callbacks), opts)) {
         return false;
     }
     host.window.SetDarkTitleBar(dark_theme_);
-    if (!host.backend.Initialize(host.window.Hwnd(), host.window.ClientWidth(),
+    if (!host.backend.Initialize(host.window.NativeHandle(), host.window.ClientWidth(),
                                  host.window.ClientHeight(), backend_.SharedContext())) {
         host.window.Destroy();
         return false;
@@ -52,9 +52,9 @@ void PigeonApp::OpenIncomingDialog(const PendingRequestSnapshot& req) {
         req, [this, is_text, text_payload](std::uint64_t id, bool accepted, bool open_url) {
             if (accepted) {
                 if (is_text) {
-                    Win32Window::SetClipboardText(window_.Hwnd(), text_payload);
+                    window_.SetClipboardText(text_payload);
                     if (open_url && IsHttpUrl(text_payload)) {
-                        Win32Window::OpenUrlDefault(window_.Hwnd(), text_payload);
+                        window_.OpenUrlDefault(text_payload);
                     }
                 }
                 session_.RespondTransfer(id, ReceiveDecision::Accept());
@@ -64,7 +64,7 @@ void PigeonApp::OpenIncomingDialog(const PendingRequestSnapshot& req) {
             }
         });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             incoming_host_.backend.Resize(w, h);
@@ -118,7 +118,7 @@ void PigeonApp::OpenIncomingDialog(const PendingRequestSnapshot& req) {
     };
 
     EnsureSecondaryHost(incoming_host_,
-                        is_text ? L"Incoming Text" : L"Incoming Transfer", 460,
+                        is_text ? "Incoming Text" : "Incoming Transfer", 460,
                         is_text ? 260 : 320, std::move(cb), false);
 }
 
@@ -127,7 +127,7 @@ void PigeonApp::OpenPairDialog(const PendingRequestSnapshot& req) {
         session_.RespondPair(id, accepted);
     });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             pair_host_.backend.Resize(w, h);
@@ -179,7 +179,7 @@ void PigeonApp::OpenPairDialog(const PendingRequestSnapshot& req) {
         pair_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(pair_host_, L"Pair Device", 400, 240, std::move(cb), false);
+    EnsureSecondaryHost(pair_host_, "Pair Device", 400, 240, std::move(cb), false);
 }
 
 void PigeonApp::OpenAddDeviceWindow() {
@@ -199,7 +199,7 @@ void PigeonApp::OpenAddDeviceWindow() {
         return std::string{};
     });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             add_device_host_.backend.Resize(w, h);
@@ -239,8 +239,7 @@ void PigeonApp::OpenAddDeviceWindow() {
     };
     cb.on_key = [this](std::uint32_t vk, bool down, bool ctrl, bool shift, bool) {
         if (ctrl && down && vk == 'V') {
-            add_device_dialog_.InsertText(
-                Win32Window::GetClipboardText(add_device_host_.window.Hwnd()));
+            add_device_dialog_.InsertText(add_device_host_.window.GetClipboardText());
             add_device_host_.window.RequestRedraw();
             return;
         }
@@ -260,7 +259,7 @@ void PigeonApp::OpenAddDeviceWindow() {
         add_device_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(add_device_host_, L"Add Device by IP", 380, 250, std::move(cb), false);
+    EnsureSecondaryHost(add_device_host_, "Add Device by IP", 380, 250, std::move(cb), false);
 }
 
 void PigeonApp::OpenQrCodeWindow() {
@@ -269,10 +268,10 @@ void PigeonApp::OpenQrCodeWindow() {
     const auto id = session_.Identity();
     const std::string name = snapshot_ ? snapshot_->device_name : settings_.device_name;
     qr_dialog_.Open(ifaces, port, id.fingerprint, name, [this](std::string_view uri) {
-        Win32Window::SetClipboardText(qr_host_.window.Hwnd(), uri);
+        qr_host_.window.SetClipboardText(uri);
     });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             qr_host_.backend.Resize(w, h);
@@ -324,7 +323,7 @@ void PigeonApp::OpenQrCodeWindow() {
         qr_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(qr_host_, L"My QR Code", 360, 440, std::move(cb), false);
+    EnsureSecondaryHost(qr_host_, "My QR Code", 360, 440, std::move(cb), false);
 }
 
 void PigeonApp::OpenWebShareWindow() {
@@ -332,17 +331,25 @@ void PigeonApp::OpenWebShareWindow() {
     const std::string name = snapshot_ ? snapshot_->device_name : settings_.device_name;
     web_share_dialog_.Open(
         ifaces, name, settings_.download_dir, settings_.data_dir,
-        [this](std::string_view url) {
-            Win32Window::SetClipboardText(web_share_host_.window.Hwnd(), url);
+        [this](std::string_view url) { web_share_host_.window.SetClipboardText(url); },
+        [this](std::function<void(std::vector<std::filesystem::path>)> on_done) {
+            web_share_host_.window.PickFilesAsync(
+                [this, on_done = std::move(on_done)](std::vector<std::filesystem::path> paths) {
+                    on_done(std::move(paths));
+                    web_share_host_.window.RequestRedraw();
+                });
         },
-        [this]() { return Win32Window::OpenFilesDialog(web_share_host_.window.Hwnd()); },
-        [this]() {
-            return Win32Window::BrowseFolderDialog(web_share_host_.window.Hwnd(),
-                                                   L"Select Folder to Share");
+        [this](std::function<void(std::optional<std::filesystem::path>)> on_done) {
+            web_share_host_.window.PickFolderAsync(
+                "Select Folder to Share",
+                [this, on_done = std::move(on_done)](std::optional<std::filesystem::path> folder) {
+                    on_done(std::move(folder));
+                    web_share_host_.window.RequestRedraw();
+                });
         },
         [this]() { window_.PostWake(); }, session_.SendLimiter(), session_.ReceiveLimiter());
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             web_share_host_.backend.Resize(w, h);
@@ -395,14 +402,14 @@ void PigeonApp::OpenWebShareWindow() {
         web_share_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(web_share_host_, L"Web Share", 420, 616, std::move(cb), false);
+    EnsureSecondaryHost(web_share_host_, "Web Share", 420, 616, std::move(cb), false);
 }
 
 void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
     if (paths.empty()) {
         return;
     }
-    if (send_files_host_.active && send_files_host_.window.Hwnd() != nullptr) {
+    if (send_files_host_.active && send_files_host_.window.IsCreated()) {
         send_files_dialog_.AddPaths(paths);
         send_files_host_.window.ShowAndRestore();
         send_files_host_.window.RequestRedraw();
@@ -416,7 +423,7 @@ void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
             (void)session_.SendFilesToPeers(target_peers, out_paths);
         });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             send_files_host_.backend.Resize(w, h);
@@ -472,29 +479,41 @@ void PigeonApp::OpenSendFilesWindow(std::vector<std::filesystem::path> paths) {
         send_files_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(send_files_host_, L"Send with Pigeon", 440, 340, std::move(cb), true,
+    EnsureSecondaryHost(send_files_host_, "Send with Pigeon", 440, 340, std::move(cb), true,
                         false);
 }
 
 void PigeonApp::OpenSettingsWindow() {
+    SettingsDialogPlatformConfig plat_cfg{};
+    plat_cfg.startup_label = std::string(StartAtLoginLabel());
+    plat_cfg.show_context_menu_option = SupportsContextMenuToggle();
+#ifdef _WIN32
+    plat_cfg.download_dir_placeholder = "Downloads\\Pigeon";
+#else
+    plat_cfg.download_dir_placeholder = "Downloads/Pigeon";
+#endif
     settings_dialog_.Open(
-        settings_, IsStartWithWindowsEnabled(), IsExplorerContextMenuEnabled(),
-        session_.PartialCacheStatsNow(),
-        [this](SessionSettings updated, bool start_with_windows, bool explorer_menu) {
+        settings_, IsStartAtLoginEnabled(), IsContextMenuEnabled(),
+        session_.PartialCacheStatsNow(), std::move(plat_cfg),
+        [this](SessionSettings updated, bool start_at_login, bool context_menu) {
             settings_ = updated;
             ApplyThemeMode(settings_.theme_mode);
             window_.SetTrayDiscoverableChecked(settings_.stay_discoverable_in_tray);
             (void)session_.UpdateSettings(settings_);
-            (void)SetStartWithWindowsEnabled(start_with_windows);
-            (void)SetExplorerContextMenuEnabled(explorer_menu);
+            (void)SetStartAtLoginEnabled(start_at_login);
+            (void)SetContextMenuEnabled(context_menu);
         },
-        [this]() {
-            return Win32Window::BrowseFolderDialog(settings_host_.window.Hwnd(),
-                                                   L"Select Download Folder");
+        [this](std::function<void(std::optional<std::filesystem::path>)> on_done) {
+            settings_host_.window.PickFolderAsync(
+                "Select Download Folder",
+                [this, on_done = std::move(on_done)](std::optional<std::filesystem::path> folder) {
+                    on_done(std::move(folder));
+                    settings_host_.window.RequestRedraw();
+                });
         },
         [this]() { return session_.ClearPartialCache(); });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             settings_host_.backend.Resize(w, h);
@@ -549,17 +568,17 @@ void PigeonApp::OpenSettingsWindow() {
         settings_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(settings_host_, L"Pigeon Settings", 460, 532, std::move(cb), false);
+    EnsureSecondaryHost(settings_host_, "Pigeon Settings", 460, 532, std::move(cb), false);
 }
 
 void PigeonApp::OpenAboutWindow() {
     const std::string fp_hex =
         snapshot_ ? FingerprintToHex(snapshot_->self_fingerprint) : std::string{};
     about_dialog_.Open(fp_hex, [this](std::string_view text) {
-        Win32Window::SetClipboardText(about_host_.window.Hwnd(), text);
+        about_host_.window.SetClipboardText(text);
     });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             about_host_.backend.Resize(w, h);
@@ -608,7 +627,7 @@ void PigeonApp::OpenAboutWindow() {
         about_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(about_host_, L"About Pigeon", 460, 210, std::move(cb), false);
+    EnsureSecondaryHost(about_host_, "About Pigeon", 460, 210, std::move(cb), false);
 }
 
 void PigeonApp::TriggerSendText(std::optional<std::size_t> peer_idx) {
@@ -619,16 +638,16 @@ void PigeonApp::TriggerSendText(std::optional<std::size_t> peer_idx) {
     const std::string target_label =
         targets.size() == 1U ? targets.front().device_name
                              : std::format("{} devices", targets.size());
-    const std::string initial_clip = Win32Window::GetClipboardText(window_.Hwnd());
+    const std::string initial_clip = window_.GetClipboardText();
 
     send_text_dialog_.Open(
         target_label, initial_clip,
-        [this]() { return Win32Window::GetClipboardText(send_text_host_.window.Hwnd()); },
+        [this]() { return send_text_host_.window.GetClipboardText(); },
         [this, targets](std::string text) {
             (void)session_.SendTextToPeers(targets, text);
         });
 
-    Win32Callbacks cb{};
+    UiWindowCallbacks cb{};
     cb.on_resize = [this](int w, int h, bool min) {
         if (!min && w > 0 && h > 0) {
             send_text_host_.backend.Resize(w, h);
@@ -683,7 +702,7 @@ void PigeonApp::TriggerSendText(std::optional<std::size_t> peer_idx) {
         send_text_host_.backend.Shutdown();
     };
 
-    EnsureSecondaryHost(send_text_host_, L"Send Text", 440, 220, std::move(cb), false);
+    EnsureSecondaryHost(send_text_host_, "Send Text", 440, 220, std::move(cb), false);
 }
 
 namespace {
@@ -713,7 +732,7 @@ void PigeonApp::TriggerOpenSelectedFile() {
             snapshot_.get(), active_section_ == SidebarSection::Transfers,
             active_section_ == SidebarSection::History, selected_row_);
         path.has_value()) {
-        Win32Window::OpenFileDefault(window_.Hwnd(), *path);
+        window_.OpenFileDefault(*path);
     }
 }
 
@@ -722,7 +741,7 @@ void PigeonApp::TriggerRevealSelectedFile() {
             snapshot_.get(), active_section_ == SidebarSection::Transfers,
             active_section_ == SidebarSection::History, selected_row_);
         path.has_value()) {
-        Win32Window::RevealInExplorer(window_.Hwnd(), *path);
+        window_.RevealInFileManager(*path);
     }
 }
 
@@ -747,9 +766,9 @@ void PigeonApp::TriggerCopySelectedText(bool open_url) {
     if (text.empty()) {
         return;
     }
-    Win32Window::SetClipboardText(window_.Hwnd(), text);
+    window_.SetClipboardText(text);
     if (open_url && IsHttpUrl(text)) {
-        Win32Window::OpenUrlDefault(window_.Hwnd(), text);
+        window_.OpenUrlDefault(text);
     }
 }
 

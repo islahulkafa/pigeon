@@ -72,6 +72,9 @@ private:
     mutable std::mutex handle_mu_;
     void* job_handle_{nullptr};
     void* read_pipe_{nullptr};
+#else
+    mutable std::mutex handle_mu_;
+    std::int64_t child_pid_{-1};
 #endif
 };
 

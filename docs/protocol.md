@@ -9,7 +9,7 @@
   - `type (u8)`: `0 = Announce`, `1 = Query`, `2 = Goodbye`
   - `fingerprint[32]`: `SHA-256(static_x25519_public_key)`
   - `tcp_port (u16 BE)`: listening TCP port
-  - `platform (u8)`: `1 = Windows`, `2 = Android`, `3 = CLI`
+  - `platform (u8)`: `0 = Unknown`, `1 = Windows`, `2 = Android`, `3 = CLI`, `4 = Linux`
   - `name_len (u8)`: `0..64`
   - `name[name_len]`: sanitized UTF-8 device name
 - Peers announce every 5 s and expire after 15 s without a datagram.
@@ -24,7 +24,7 @@
 | Type | Name | Payload |
 | :--- | :--- | :--- |
 | `0x01` | `Offer` | `sender_name` (`u16` len + UTF-8), `entry_count (u32 BE)`, entries `[rel_path, size (u64 BE), is_dir (u8)]` |
-| `0x02` | `Accept` | empty |
+| `0x02` | `Accept` | empty, or `hint_count (u32 BE)` + hints `[file_index (u32 BE), offset (u64 BE), prefix_sha256[32]]` |
 | `0x03` | `Decline` | `reason` (`u16` len + UTF-8) |
 | `0x04` | `FileData` | `file_index (u32 BE)`, chunk bytes (<= 60 KiB) |
 | `0x05` | `FileEnd` | `file_index (u32 BE)`, `sha256[32]` |
@@ -33,6 +33,9 @@
 | `0x08` | `PairProposal` | `device_name` (`u16` len + UTF-8) |
 | `0x09` | `PairConfirm` | `accepted (u8)` (`0` or `1`) |
 | `0x0A` | `Continuation` | `is_last (u8)`, chunk bytes (for large manifests) |
+| `0x0B` | `TextOffer` | `sender_name` (`u16` len + UTF-8), `text` (`u16` len + UTF-8, 1..60 KiB) |
+| `0x0C` | `FileResume` | `file_index (u32 BE)`, `start_offset (u64 BE)` |
+| `0x0D` | `ClipboardSync` | `sender_name` (`u16` len + UTF-8), `content_sha256[32]`, `text` (`u16` len + UTF-8, 1..60 KiB) |
 
 ## 4. Pairing Code
 

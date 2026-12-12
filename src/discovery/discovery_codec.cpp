@@ -105,7 +105,7 @@ Result<DiscoveryPacket> DecodeDiscoveryPacket(std::span<const std::uint8_t> data
     std::memcpy(pkt.fingerprint.data(), data.data() + 6U, 32U);
     pkt.tcp_port =
         static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[38]) << 8U) | data[39]);
-    pkt.platform = data[40] <= static_cast<std::uint8_t>(DevicePlatform::Cli)
+    pkt.platform = data[40] <= static_cast<std::uint8_t>(DevicePlatform::Linux)
                        ? static_cast<DevicePlatform>(data[40])
                        : DevicePlatform::Unknown;
 

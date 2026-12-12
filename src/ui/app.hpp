@@ -15,9 +15,9 @@
 #include "ui/layout/ui_state.hpp"
 #include "ui/layout/widget_state.hpp"
 #include "ui/layout/window_layout.hpp"
-#include "ui/platform/d3d12_skia_backend.hpp"
-#include "ui/platform/win32_window.hpp"
-#include "ui/platform/windows_integration.hpp"
+#include "ui/platform/platform_integration.hpp"
+#include "ui/platform/skia_backend.hpp"
+#include "ui/platform/ui_window.hpp"
 #include "ui/widgets/icons.hpp"
 #include "ui/widgets/widgets.hpp"
 
@@ -61,8 +61,8 @@ private:
     };
 
     struct SecondaryHost {
-        Win32Window window;
-        D3D12SkiaBackend backend;
+        UiWindow window;
+        UiSkiaBackend backend;
         bool active{false};
     };
 
@@ -104,8 +104,8 @@ private:
         std::optional<std::size_t> peer_idx = std::nullopt) const;
     [[nodiscard]] bool IsPeerSelected(const Fingerprint& fp) const noexcept;
 
-    bool EnsureSecondaryHost(SecondaryHost& host, const std::wstring& title, int width, int height,
-                             Win32Callbacks callbacks, bool resizable, bool owned_by_main = true);
+    bool EnsureSecondaryHost(SecondaryHost& host, std::string_view title, int width, int height,
+                             UiWindowCallbacks callbacks, bool resizable, bool owned_by_main = true);
     void CloseSecondaryHost(SecondaryHost& host) noexcept;
     void OpenIncomingDialog(const PendingRequestSnapshot& req);
     void OpenPairDialog(const PendingRequestSnapshot& req);
@@ -130,8 +130,8 @@ private:
     SessionSettings settings_{};
     UiState ui_state_{};
 
-    Win32Window window_;
-    D3D12SkiaBackend backend_;
+    UiWindow window_;
+    UiSkiaBackend backend_;
     ThemePalette palette_{ThemePalette::Dark()};
     bool dark_theme_{true};
     bool shutting_down_{false};

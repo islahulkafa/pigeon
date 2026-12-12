@@ -16,11 +16,23 @@ set(UNIT_TEST_SOURCES
     unit/test_resilience.cpp
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND UNIT_TEST_SOURCES unit/test_platform_linux.cpp)
+    if(PIGEON_HAS_DBUS)
+        list(APPEND UNIT_TEST_SOURCES
+            unit/test_ui_platform_linux.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/platform/linux_integration.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/platform/linux_dbus.cpp
+        )
+    endif()
+endif()
+
 add_executable(unit_tests ${UNIT_TEST_SOURCES})
 target_link_libraries(unit_tests
     PRIVATE
         pigeon_core
         pigeon_ui_layout
+        $<$<AND:$<STREQUAL:${CMAKE_SYSTEM_NAME},Linux>,$<BOOL:${PIGEON_HAS_DBUS}>>:PkgConfig::DBUS>
         pigeon_warnings
         pigeon_sanitizers
         GTest::gtest

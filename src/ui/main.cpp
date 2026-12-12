@@ -1,6 +1,10 @@
 #include "ui/app.hpp"
-#include "ui/platform/windows_integration.hpp"
+#include "ui/platform/platform_integration.hpp"
 
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,8 +14,6 @@
 #include <windows.h>
 
 #include <shellapi.h>
-#include <string>
-#include <vector>
 
 namespace {
 
@@ -52,3 +54,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     return app.Run();
 }
+#else
+int main(int argc, char** argv) {
+    std::vector<std::string> args;
+    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0U);
+    for (int i = 1; i < argc; ++i) {
+        args.emplace_back(argv[i]);
+    }
+    pigeon::SingleInstanceGuard instance_guard;
+    if (!instance_guard.AcquireOrForward(args)) {
+        return 0;
+    }
+
+    pigeon::PigeonApp app;
+    if (!app.Initialize(args)) {
+        return 1;
+    }
+    return app.Run();
+}
+#endif
